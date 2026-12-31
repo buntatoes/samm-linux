@@ -6,6 +6,7 @@
 import "std/test" as t
 import "std/fs" as fs
 import "std/path" as path
+import "std/process" as process
 import "std/result" as res
 import "archive" as archive
 import "cli" as cli
@@ -113,4 +114,37 @@ def test_install_mod_folder_copies_safely() -> Void
   t.assert(res.is_err(r_self), "refuses copying mods dir into itself")
 
   _ = fs.remove_all(import_root)
+end
+
+def test_install_7z_roundtrip_via_staged_dir() -> Void
+  if process.look_path("7z") == nil
+    return
+  end
+  root = "/tmp/samm_7z_import_test"
+  _ = fs.remove_all(root)
+  src_mod = path.join(root, "src/RingPack")
+  mods_dir = path.join(root, "mods")
+  arc_path = path.join(root, "RingPack.7z")
+  _ = fs.mkdir_all(src_mod)
+  _ = fs.mkdir_all(mods_dir)
+  _ = fs.write_file(path.join(src_mod, "mod.ini"), "Name=Ring Pack\nVersion=1.0\n")
+
+  a_args = Array[String].new()
+  a_args.push("a")
+  a_args.push("-y")
+  a_args.push(arc_path)
+  a_args.push(src_mod)
+  ares = process.capture("7z", a_args)
+  match ares
+  when .ok(out)
+    t.assert_eq_i64(out.status.to_i64, 0, "7z created test archive")
+  when .err(_)
+    t.fail("7z failed to run")
+  end
+
+  ires = archive.install_any_mod(arc_path, mods_dir)
+  t.assert(res.is_ok(ires), "install_any_mod handles .7z")
+  t.assert(fs.is_file(path.join(mods_dir, "RingPack/mod.ini")), "extracted mod.ini exists")
+
+  _ = fs.remove_all(root)
 end

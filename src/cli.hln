@@ -45,7 +45,7 @@ priv def print_usage() -> Void
   puts("          [--profile <name>]")
   puts("  order <folder> <index> --game sadx|sa2    Move an enabled mod to load-order index")
   puts("        [--profile <name>]")
-  puts("  install <archive.zip> [--mods-dir <dir>]  Safely extract a .zip mod archive")
+  puts("  install <archive|folder> [--mods-dir <dir>] Import .zip/.7z/.rar archive or folder")
   puts("          [--game sadx|sa2]")
   puts("  launch [--game sadx|sa2]                  Launch the game through Steam on Proton")
   puts("  launch-hint [--game sadx|sa2]             Print read-only Steam Launch Options hint")
@@ -360,19 +360,13 @@ priv def cmd_install(args: Array[String], start: Usize) -> I32
     end
   end
 
-  kind = archive.detect_archive_kind(arc_path)
-  if kind != "zip"
-    process.eputs("samm-linux: #{archive.archive_kind_notice(kind)}")
-    return 1
-  end
-
   dir_opt = resolve_mods_dir(game_id, mods_dir_arg)
   if dir_opt == nil
     process.eputs("samm-linux: could not locate a mods directory; pass --mods-dir <path>")
     return 1
   end
 
-  inst_res = archive.install_zip_archive(arc_path, dir_opt)
+  inst_res = archive.install_any_mod(arc_path, dir_opt)
   match inst_res
   when .ok(folder)
     puts("Installed mod folder '#{folder}' into #{dir_opt}.")

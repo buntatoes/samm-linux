@@ -7,6 +7,7 @@
 import "std/result" as res
 import "std/fs" as fs
 import "std/path" as path
+import "std/process" as process
 import "std/str" as str
 import "std/compress/zip" as zip
 
@@ -428,7 +429,7 @@ def install_mod_folder(src_dir: String, mods_dir: String) -> res.Result[String, 
     return res.Result[String, String].err("selected mod folder does not exist")
   end
   if mods_dir.len == 0
-    return res.Result[String, String].err("no SA2 mods directory configured")
+    return res.Result[String, String].err("no mods directory configured")
   end
   if fs.is_symlink(src_dir)
     return res.Result[String, String].err("refusing to import symlink folder")
@@ -447,7 +448,7 @@ def install_mod_folder(src_dir: String, mods_dir: String) -> res.Result[String, 
   end
   dest_dir = path.join(mods_real, folder_name)
   if dest_dir == src_real
-    return res.Result[String, String].err("folder is already inside the SA2 mods directory")
+    return res.Result[String, String].err("folder is already inside the mods directory")
   end
   if str.starts_with(dest_dir, src_real + "/")
     return res.Result[String, String].err("cannot copy a parent folder into itself")
@@ -461,4 +462,156 @@ def install_mod_folder(src_dir: String, mods_dir: String) -> res.Result[String, 
   total: U64 = 0
   _ = copy_dir_recursive(src_real, dest_dir, buf, &count, &total)?
   res.Result[String, String].ok(folder_name)
+end
+
+priv def find_external_extractor(kind: String) -> String?
+  if kind == "7z"
+    if process.look_path("7z") != nil
+      return "7z"
+    end
+    if process.look_path("7zz") != nil
+      return "7zz"
+    end
+    if process.look_path("7za") != nil
+      return "7za"
+    end
+    return nil
+  end
+  if kind == "rar"
+    if process.look_path("unrar") != nil
+      return "unrar"
+    end
+    if process.look_path("7z") != nil
+      return "7z"
+    end
+    if process.look_path("7zz") != nil
+      return "7zz"
+    end
+    return nil
+  end
+  nil
+end
+
+priv def install_staged_archive(stage_dir: String, archive_path: String, mods_dir: String) -> res.Result[String, String]
+  entries = fs.list_dir(stage_dir)?
+  real_names = Array[String].new()
+  i: Usize = 0
+  while i < entries.len
+    e = entries[i]
+    if e.name != "." and e.name != ".."
+      real_names.push(e.name)
+    end
+    i += 1
+  end
+  if real_names.len == 0
+    return res.Result[String, String].err("archive extracted no files")
+  end
+
+  # Single top-level directory: import it directly under its own folder name.
+  if real_names.len == 1
+    sole_path = path.join(stage_dir, real_names[0])
+    if fs.is_dir(sole_path) and !fs.is_symlink(sole_path)
+      return install_mod_folder(sole_path, mods_dir)
+    end
+  end
+
+  # Flat archive (or multiple top-level items): wrap inside sanitized archive stem.
+  stem = path.stem(archive_path)
+  folder_name = sanitize_folder_name(stem)
+  if folder_name.len == 0 or !is_safe_rel_path(folder_name)
+    folder_name = "imported_mod"
+  end
+  if !fs.mkdir_all(mods_dir)
+    return res.Result[String, String].err("failed to create mods directory: #{mods_dir}")
+  end
+  mods_real = fs.realpath(mods_dir)?
+  dest_dir = path.join(mods_real, folder_name)
+  if fs.is_symlink(dest_dir)
+    return res.Result[String, String].err("refusing to overwrite symlink inside mods directory")
+  end
+  buf = Heap.alloc_slice[U8](copy_buf_bytes)
+  defer Heap.free_slice(buf)
+  count: Usize = 0
+  total: U64 = 0
+  _ = copy_dir_recursive(stage_dir, dest_dir, buf, &count, &total)?
+  res.Result[String, String].ok(folder_name)
+end
+
+priv def cleanup_stage_dir(stage_dir: String) -> Void
+  _ = fs.remove_all(stage_dir)
+end
+
+def install_external_archive(arc_path: String, mods_dir: String, kind: String) -> res.Result[String, String]
+  if arc_path.len == 0 or !fs.is_file(arc_path)
+    return res.Result[String, String].err("archive file does not exist: #{arc_path}")
+  end
+  tool_opt = find_external_extractor(kind)
+  if tool_opt == nil
+    return res.Result[String, String].err(archive_kind_notice(kind))
+  end
+  tool = tool_opt
+
+  stage_dir = path.join(fs.temp_dir(), "samm_stage_#{process.pid()}_#{kind}")
+  _ = fs.remove_all(stage_dir)
+  if !fs.mkdir_all(stage_dir)
+    return res.Result[String, String].err("failed to create temporary staging directory")
+  end
+  defer cleanup_stage_dir(stage_dir)
+
+  args = Array[String].new()
+  if tool == "unrar"
+    args.push("x")
+    args.push("-y")
+    args.push("-o+")
+    args.push("--")
+    args.push(arc_path)
+    args.push(stage_dir + "/")
+  else
+    args.push("x")
+    args.push("-y")
+    args.push("-bb0")
+    args.push("-bd")
+    args.push("-o#{stage_dir}")
+    args.push("--")
+    args.push(arc_path)
+  end
+
+  out_res = process.capture(tool, args)
+  match out_res
+  when .err(e)
+    return res.Result[String, String].err("failed to run #{tool}: #{e}")
+  when .ok(out)
+    if out.status != 0
+      detail = str.trim(out.stderr)
+      if detail.len == 0
+        detail = str.trim(out.stdout)
+      end
+      if detail.len > 160
+        detail = detail.slice(0, 160).to_string
+      end
+      if detail.len > 0
+        return res.Result[String, String].err("#{tool} failed: #{detail}")
+      end
+      return res.Result[String, String].err("#{tool} exited with status #{out.status}")
+    end
+  end
+
+  install_staged_archive(stage_dir, arc_path, mods_dir)
+end
+
+def install_any_mod(src_path: String, mods_dir: String) -> res.Result[String, String]
+  trimmed = str.trim(src_path)
+  if trimmed.len == 0
+    return res.Result[String, String].err("select or enter a mod archive (.zip, .7z, .rar) or folder path")
+  end
+  if fs.is_dir(trimmed)
+    return install_mod_folder(trimmed, mods_dir)
+  end
+  kind = detect_archive_kind(trimmed)
+  if kind == "zip"
+    return install_zip_archive(trimmed, mods_dir)
+  elsif kind == "7z" or kind == "rar"
+    return install_external_archive(trimmed, mods_dir, kind)
+  end
+  res.Result[String, String].err("Unsupported format; pick a .zip, .7z, .rar archive or an extracted mod folder.")
 end

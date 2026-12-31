@@ -221,8 +221,9 @@ priv def try_pick_zip_dialog() -> String
   if process.look_path("zenity") != nil
     args = Array[String].new()
     args.push("--file-selection")
-    args.push("--title=Select SA2 Mod Archive (.zip)")
-    args.push("--file-filter=ZIP archives | *.zip *.ZIP")
+    args.push("--title=Select Mod Archive (.zip, .7z, .rar)")
+    args.push("--file-filter=Mod archives | *.zip *.ZIP *.7z *.7Z *.rar *.RAR")
+    args.push("--file-filter=All files | *")
     out_res = process.capture("zenity", args)
     match out_res
     when .ok(res)
@@ -237,7 +238,7 @@ priv def try_pick_zip_dialog() -> String
     args = Array[String].new()
     args.push("--getopenfilename")
     args.push(".")
-    args.push("*.zip *.ZIP | ZIP archives")
+    args.push("*.zip *.ZIP *.7z *.7Z *.rar *.RAR | Mod archives")
     out_res = process.capture("kdialog", args)
     match out_res
     when .ok(res)
@@ -581,42 +582,23 @@ class GuiState
   def do_install_zip(zip_path_raw: String) -> Void
     zp = str.trim(zip_path_raw)
     if zp.len == 0
-      self.set_toast("Select or enter a .zip archive or mod folder path.", ui.ToastKind.warning)
+      self.set_toast("Select or enter a .zip, .7z, .rar archive or mod folder.", ui.ToastKind.warning)
       return
     end
     if @current_mods_dir.len == 0
       self.set_toast("No #{self.active_game_short()} mods directory detected.", ui.ToastKind.warning)
       return
     end
-    if fs.is_dir(zp)
-      fres = archive.install_mod_folder(zp, @current_mods_dir)
-      match fres
-      when .ok(folder)
-        @mod_list = mods.scan_mods(@current_mods_dir, @active_order)
-        @conflicts = mods.detect_conflicts(@mod_list)
-        @install_modal_open = false
-        @install_zip_path = ""
-        self.set_toast("Imported folder '#{folder}' into #{self.active_game_short()} mods folder.", ui.ToastKind.success)
-      when .err(e)
-        self.set_toast("Folder import failed: #{e}", ui.ToastKind.error)
-      end
-      return
-    end
-    kind = archive.detect_archive_kind(zp)
-    if kind != "zip"
-      self.set_toast(archive.archive_kind_notice(kind), ui.ToastKind.warning)
-      return
-    end
-    ires = archive.install_zip_archive(zp, @current_mods_dir)
+    ires = archive.install_any_mod(zp, @current_mods_dir)
     match ires
     when .ok(folder)
       @mod_list = mods.scan_mods(@current_mods_dir, @active_order)
       @conflicts = mods.detect_conflicts(@mod_list)
       @install_modal_open = false
       @install_zip_path = ""
-      self.set_toast("Installed '#{folder}' into #{self.active_game_short()} mods folder.", ui.ToastKind.success)
+      self.set_toast("Imported '#{folder}' into #{self.active_game_short()} mods folder.", ui.ToastKind.success)
     when .err(e)
-      self.set_toast("Install failed: #{e}", ui.ToastKind.error)
+      self.set_toast("Import failed: #{e}", ui.ToastKind.error)
     end
   end
 end
@@ -1157,12 +1139,12 @@ priv def render_frame(u: Ptr[ui.Ui], frame: Ptr[app.AppFrame], st: GuiState) -> 
 
   # In-app Import mod modal (.zip or extracted folder)
   if st.install_modal_open
-    still_open = u.modal("samm_install_modal", "Import #{st.active_game_short()} Mod (.zip or Folder)", st.install_modal_open, fn() -> Void do
-      u.muted_label("Pick a .zip archive or unpacked mod folder, or open your #{st.active_game_short()} mods folder.")
-      st.install_zip_path = u.text_input("Mod path (.zip or folder)", st.install_zip_path)
+    still_open = u.modal("samm_install_modal", "Import #{st.active_game_short()} Mod (.zip / .7z / .rar / Folder)", st.install_modal_open, fn() -> Void do
+      u.muted_label("Pick a .zip, .7z, or .rar archive, a mod folder, or open your mods folder.")
+      st.install_zip_path = u.text_input("Mod path", st.install_zip_path)
       u.space(4)
       u.hstack(34, 8) do |mb1|
-        if mb1.button("Pick .zip")
+        if mb1.button("Pick Archive")
           st.modal_action = 1
         end
         if mb1.button("Pick Folder")
@@ -1213,7 +1195,7 @@ priv def render_frame(u: Ptr[ui.Ui], frame: Ptr[app.AppFrame], st: GuiState) -> 
       if picked.len > 0
         st.install_zip_path = picked
       else
-        st.set_toast("No .zip selected (or dialog unavailable); paste the path above.", ui.ToastKind.info)
+        st.set_toast("No archive selected (or dialog unavailable); paste the path above.", ui.ToastKind.info)
       end
     elsif act == 2
       picked_dir = try_pick_folder_dialog()
