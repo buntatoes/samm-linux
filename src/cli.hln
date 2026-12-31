@@ -6,10 +6,12 @@
 # safe ZIP archive installation, read-only Steam launch option hints, and GUI launch.
 
 import "std/process" as process
+import "std/result" as res
 import "std/str" as str
 import "steam" as steam
 import "mods" as mods
 import "archive" as archive
+import "loader" as loader
 import "gui" as gui
 
 priv const app_version: String = "0.1.0"
@@ -24,7 +26,9 @@ priv def is_known_cmd(tok: String) -> Bool
     tok == "version" or tok == "-v" or tok == "--version" or \
     tok == "scan" or tok == "list" or tok == "enable" or \
     tok == "disable" or tok == "order" or tok == "install" or \
-    tok == "launch-hint" or tok == "launch" or tok == "profile" or tok == "gui"
+    tok == "launch-hint" or tok == "launch" or tok == "profile" or \
+    tok == "status" or tok == "sync" or tok == "install-loader" or \
+    tok == "uninstall-loader" or tok == "gui"
 end
 
 priv def print_usage() -> Void
@@ -47,6 +51,11 @@ priv def print_usage() -> Void
   puts("        [--profile <name>]")
   puts("  install <archive|folder> [--mods-dir <dir>] Import .zip/.7z/.rar archive or folder")
   puts("          [--game sadx|sa2]")
+  puts("  status [--game sadx|sa2]                  Show loader, profile JSON, and launch-option status")
+  puts("  sync [--game sadx|sa2] [--profile <name>] Sync profile JSON and legacy *ModLoader.ini")
+  puts("  install-loader --game sadx|sa2            Download/install official X-Hax loader (.7z)")
+  puts("                 [--archive <path>]         Use a local loader .7z archive instead of downloading")
+  puts("  uninstall-loader --game sadx|sa2          Restore backed-up stock game DLL")
   puts("  launch [--game sadx|sa2]                  Launch the game through Steam on Proton")
   puts("  launch-hint [--game sadx|sa2]             Print read-only Steam Launch Options hint")
   puts("  profile save|show <name> --game sadx|sa2  Save or inspect a named load-order profile")
@@ -455,11 +464,254 @@ priv def cmd_launch_hint(args: Array[String], start: Usize) -> I32
   end
   if printed == 0
     puts("No matching Steam install found. Typical Proton override format:")
-    puts("  WINEDLLOVERRIDES=\"d3d8=n,b\" %command%     (SADX)")
-    puts("  WINEDLLOVERRIDES=\"DATA_DLL=n,b\" %command% (SA2)")
+    puts("  WINEDLLOVERRIDES=\"CHRMODELS=n,b\" %command% (SADX; legacy loader used d3d8=n,b)")
+    puts("  WINEDLLOVERRIDES=\"DATA_DLL=n,b\" %command%  (SA2)")
     puts("Note: samm-linux never modifies Steam configuration files.")
   end
   0
+end
+
+priv def cmd_status(args: Array[String], start: Usize) -> I32
+  game_id = ""
+  prof_name = default_profile
+  i = start
+  while i < args.len
+    tok = args[i]
+    if tok == "--game"
+      if i + 1 >= args.len
+        process.eputs("samm-linux: missing value for --game")
+        return 1
+      end
+      game_id = str.to_lower(args[i + 1])
+      if !is_valid_game_id(game_id)
+        process.eputs("samm-linux: invalid --game '#{game_id}' (expected sadx or sa2)")
+        return 1
+      end
+      i += 2
+    elsif tok == "--profile"
+      if i + 1 >= args.len
+        process.eputs("samm-linux: missing value for --profile")
+        return 1
+      end
+      prof_name = args[i + 1]
+      i += 2
+    else
+      process.eputs("samm-linux: unknown option '#{tok}' for status")
+      return 1
+    end
+  end
+
+  games = steam.discover_games()
+  if games.len == 0
+    puts("No Sonic Adventure DX (71250) or Sonic Adventure 2 (213610) installs found.")
+    return 0
+  end
+  shown: Usize = 0
+  j: Usize = 0
+  while j < games.len
+    g = games[j]
+    if game_id.len == 0 or g.id == game_id
+      order = load_active_order(g.id, prof_name)
+      ls = loader.inspect_loader(g.id, g.install_dir, g.mods_dir, order)
+      ini_ok = mods.loader_ini_matches(g.loader_ini, order)
+      state_lbl = "not installed"
+      if ls.installed
+        if ls.version.len > 0
+          state_lbl = "installed (v#{ls.version})"
+        else
+          state_lbl = "installed"
+        end
+      elsif ls.partial
+        state_lbl = "partial (check backup/loader DLL)"
+      end
+      prof_lbl = "pending"
+      if ls.profile_synced
+        prof_lbl = "synced"
+      end
+      ini_lbl = "pending"
+      if ini_ok
+        ini_lbl = "synced"
+      end
+      puts("[#{g.id}] #{g.name} (AppID #{g.app_id})")
+      puts("  loader:       #{state_lbl}")
+      puts("  profile_json: #{prof_lbl} (#{ls.active_profile_json})")
+      puts("  legacy_ini:   #{ini_lbl} (#{g.loader_ini})")
+      puts("  launch_opt:   #{ls.launch_opt_state} (expected: #{steam.launch_option_hint(g)})")
+      shown += 1
+    end
+    j += 1
+  end
+  if shown == 0
+    process.eputs("samm-linux: no install found for game '#{game_id}'")
+    return 1
+  end
+  0
+end
+
+priv def cmd_sync(args: Array[String], start: Usize) -> I32
+  game_id = ""
+  prof_name = default_profile
+  i = start
+  while i < args.len
+    tok = args[i]
+    if tok == "--game"
+      if i + 1 >= args.len
+        process.eputs("samm-linux: missing value for --game")
+        return 1
+      end
+      game_id = str.to_lower(args[i + 1])
+      if !is_valid_game_id(game_id)
+        process.eputs("samm-linux: invalid --game '#{game_id}' (expected sadx or sa2)")
+        return 1
+      end
+      i += 2
+    elsif tok == "--profile"
+      if i + 1 >= args.len
+        process.eputs("samm-linux: missing value for --profile")
+        return 1
+      end
+      prof_name = args[i + 1]
+      i += 2
+    else
+      process.eputs("samm-linux: unknown option '#{tok}' for sync")
+      return 1
+    end
+  end
+
+  games = steam.discover_games()
+  target_game: steam.GameInstall? = nil
+  if game_id.len > 0
+    target_game = find_game(games, game_id)
+  elsif games.len > 0
+    target_game = games[0]
+  end
+  if target_game == nil
+    process.eputs("samm-linux: no matching Steam install found")
+    return 1
+  end
+  g = target_game
+  order = load_active_order(g.id, prof_name)
+  jres = loader.sync_loader_profile_json(g.id, g.mods_dir, order)
+  match jres
+  when .err(e)
+    process.eputs("samm-linux: failed syncing profile JSON: #{e}")
+    return 1
+  when .ok(jpath)
+    ires = mods.sync_loader_ini(g.loader_ini, order)
+    match ires
+    when .err(e2)
+      process.eputs("samm-linux: failed syncing legacy INI: #{e2}")
+      return 1
+    when .ok(_)
+      puts("Synced #{order.len} mod(s) for #{g.id}:")
+      puts("  #{jpath}")
+      puts("  #{g.loader_ini}")
+      return 0
+    end
+  end
+end
+
+priv def cmd_install_loader(args: Array[String], start: Usize) -> I32
+  game_id = ""
+  arc_path = ""
+  i = start
+  while i < args.len
+    tok = args[i]
+    if tok == "--game"
+      if i + 1 >= args.len
+        process.eputs("samm-linux: missing value for --game")
+        return 1
+      end
+      game_id = str.to_lower(args[i + 1])
+      if !is_valid_game_id(game_id)
+        process.eputs("samm-linux: invalid --game '#{game_id}' (expected sadx or sa2)")
+        return 1
+      end
+      i += 2
+    elsif tok == "--archive"
+      if i + 1 >= args.len
+        process.eputs("samm-linux: missing value for --archive")
+        return 1
+      end
+      arc_path = args[i + 1]
+      i += 2
+    else
+      process.eputs("samm-linux: unknown option '#{tok}' for install-loader")
+      return 1
+    end
+  end
+  if !is_valid_game_id(game_id)
+    process.eputs("samm-linux: install-loader requires --game sadx or --game sa2")
+    return 1
+  end
+  games = steam.discover_games()
+  g_opt = find_game(games, game_id)
+  if g_opt == nil
+    process.eputs("samm-linux: no Steam install detected for #{game_id}")
+    return 1
+  end
+  g = g_opt
+  res_inst = res.Result[String, String].err("not started")
+  if arc_path.len > 0
+    res_inst = loader.install_loader_from_archive(g.id, g.install_dir, g.mods_dir, arc_path)
+  else
+    res_inst = loader.install_loader_online(g.id, g.install_dir, g.mods_dir)
+  end
+  match res_inst
+  when .err(e)
+    process.eputs("samm-linux: install-loader failed: #{e}")
+    return 1
+  when .ok(ver)
+    order = load_active_order(g.id, default_profile)
+    _ = loader.sync_loader_profile_json(g.id, g.mods_dir, order)
+    puts("Installed #{g.id} mod loader (#{ver}).")
+    puts("Set Steam Launch Options manually to:")
+    puts("  #{steam.launch_option_hint(g)}")
+    return 0
+  end
+end
+
+priv def cmd_uninstall_loader(args: Array[String], start: Usize) -> I32
+  game_id = ""
+  i = start
+  while i < args.len
+    tok = args[i]
+    if tok == "--game"
+      if i + 1 >= args.len
+        process.eputs("samm-linux: missing value for --game")
+        return 1
+      end
+      game_id = str.to_lower(args[i + 1])
+      if !is_valid_game_id(game_id)
+        process.eputs("samm-linux: invalid --game '#{game_id}' (expected sadx or sa2)")
+        return 1
+      end
+      i += 2
+    else
+      process.eputs("samm-linux: unknown option '#{tok}' for uninstall-loader")
+      return 1
+    end
+  end
+  if !is_valid_game_id(game_id)
+    process.eputs("samm-linux: uninstall-loader requires --game sadx or --game sa2")
+    return 1
+  end
+  games = steam.discover_games()
+  g_opt = find_game(games, game_id)
+  if g_opt == nil
+    process.eputs("samm-linux: no Steam install detected for #{game_id}")
+    return 1
+  end
+  g = g_opt
+  ures = loader.uninstall_loader(g.id, g.install_dir, g.mods_dir)
+  match ures
+  when .err(e)
+    process.eputs("samm-linux: uninstall-loader failed: #{e}")
+    return 1
+  when .ok(_)
+    puts("Restored stock DLL and removed #{g.id} mod loader.")
+    return 0
+  end
 end
 
 priv def cmd_profile(args: Array[String], start: Usize) -> I32
@@ -566,6 +818,14 @@ def run_cli(args: Array[String]) -> I32
     return cmd_launch(args, start + 1)
   elsif cmd == "launch-hint"
     return cmd_launch_hint(args, start + 1)
+  elsif cmd == "status"
+    return cmd_status(args, start + 1)
+  elsif cmd == "sync"
+    return cmd_sync(args, start + 1)
+  elsif cmd == "install-loader"
+    return cmd_install_loader(args, start + 1)
+  elsif cmd == "uninstall-loader"
+    return cmd_uninstall_loader(args, start + 1)
   elsif cmd == "profile"
     return cmd_profile(args, start + 1)
   elsif cmd == "gui"

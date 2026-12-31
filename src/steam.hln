@@ -190,7 +190,46 @@ def steam_root_candidates() -> Array[String]
   out
 end
 
-priv def find_child_ci(dir_path: String, target_name: String, want_dir: Bool) -> String?
+def parse_launch_options_for_app(vdf_text: String, app_id: String) -> String?
+  pos: Usize = 0
+  stack = Array[String].new()
+  pending_key: String? = nil
+
+  while true
+    tok = next_vdf_token(vdf_text, pos)
+    if tok == nil
+      break
+    end
+    pos = tok.next_pos
+    if !tok.is_quoted and tok.text == "{"
+      if pending_key != nil
+        stack.push(pending_key)
+      else
+        stack.push("")
+      end
+      pending_key = nil
+    elsif !tok.is_quoted and tok.text == "}"
+      if stack.len > 0
+        _ = stack.pop()
+      end
+      pending_key = nil
+    elsif tok.is_quoted
+      if pending_key == nil
+        pending_key = tok.text
+      else
+        if stack.len >= 2 and str.equal_fold(stack[stack.len - 2], "apps") and stack[stack.len - 1] == app_id and str.equal_fold(pending_key, "LaunchOptions")
+          return tok.text
+        end
+        pending_key = nil
+      end
+    else
+      pending_key = nil
+    end
+  end
+  nil
+end
+
+def find_child_ci(dir_path: String, target_name: String, want_dir: Bool) -> String?
   listing = fs.list_dir(dir_path)
   match listing
   when .ok(entries)
@@ -350,10 +389,10 @@ end
 
 def launch_option_hint(game: GameInstall) -> String
   if game.id == "sadx"
-    return "WINEDLLOVERRIDES=\"d3d8=n,b\" %command%"
+    return "WINEDLLOVERRIDES=\"CHRMODELS=n,b\" %command%"
   end
   if game.id == "sa2"
-    return "WINEDLLOVERRIDES=\"DATA_DLL=n,b\" %command% (for SA2ModLoader placed in resource/gd_PC/DLL/; add manually in Steam Launch Options)"
+    return "WINEDLLOVERRIDES=\"DATA_DLL=n,b\" %command%"
   end
   "Check your mod loader DLL name and set WINEDLLOVERRIDES=\"<dll>=n,b\" %command% manually in Steam Launch Options"
 end

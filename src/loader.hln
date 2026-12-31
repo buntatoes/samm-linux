@@ -1,0 +1,781 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 buntatoes
+#
+# Pure-H mod loader inspection, upstream download/install (user-triggered only),
+# uninstall/restore, mods/.modloader/profiles JSON sync, and read-only Steam
+# LaunchOptions verification for Sonic Adventure 2 and Sonic Adventure DX.
+#
+# No third-party mod loader DLLs or binaries are bundled in this repository.
+
+import "std/fs" as fs
+import "std/json" as json
+import "std/path" as path
+import "std/process" as process
+import "std/result" as res
+import "std/str" as str
+import "archive" as archive
+import "steam" as steam
+
+struct LoaderSpec
+  game_id: String
+  app_id: String
+  loader_dll_name: String
+  version_file: String
+  target_dll_name: String
+  backup_dll_name: String
+  override_stem: String
+  override_flag: String
+  download_url: String
+end
+
+struct LoaderStatus
+  installed: Bool
+  partial: Bool
+  version: String
+  loader_dir: String
+  loader_dll: String
+  target_dll: String
+  backup_dll: String
+  profiles_json: String
+  active_profile_json: String
+  profile_synced: Bool
+  launch_opt_state: String
+end
+
+def loader_spec(game_id: String) -> LoaderSpec?
+  gid = str.to_lower(game_id)
+  if gid == "sa2"
+    return LoaderSpec.new(
+      "sa2",
+      "213610",
+      "SA2ModLoader.dll",
+      "sa2mlver.txt",
+      "Data_DLL.dll",
+      "Data_DLL_orig.dll",
+      "data_dll",
+      "WINEDLLOVERRIDES=\"DATA_DLL=n,b\" %command%",
+      "https://github.com/X-Hax/sa2-mod-loader/releases/latest/download/SA2ModLoader.7z"
+    )
+  end
+  if gid == "sadx"
+    return LoaderSpec.new(
+      "sadx",
+      "71250",
+      "SADXModLoader.dll",
+      "sadxmlver.txt",
+      "CHRMODELS.dll",
+      "CHRMODELS_orig.dll",
+      "chrmodels",
+      "WINEDLLOVERRIDES=\"CHRMODELS=n,b\" %command%",
+      "https://github.com/X-Hax/sadx-mod-loader/releases/latest/download/SADXModLoader.7z"
+    )
+  end
+  nil
+end
+
+priv def resolve_child_ci(parent: String, name: String, want_dir: Bool) -> String
+  found = steam.find_child_ci(parent, name, want_dir)
+  if found != nil
+    return found
+  end
+  path.join(parent, name)
+end
+
+priv def resolve_target_dll_dir(game_id: String, install_dir: String) -> String
+  gid = str.to_lower(game_id)
+  if gid == "sa2"
+    d1 = resolve_child_ci(install_dir, "resource", true)
+    d2 = resolve_child_ci(d1, "gd_PC", true)
+    d3 = resolve_child_ci(d2, "DLL", true)
+    return resolve_child_ci(d3, "Win32", true)
+  end
+  resolve_child_ci(install_dir, "System", true)
+end
+
+priv def is_safe_profile_filename(name: String) -> Bool
+  if name.len == 0 or name == "." or name == ".."
+    return false
+  end
+  if str.contains(name, "..")
+    return false
+  end
+  i: Usize = 0
+  while i < name.len
+    c = name[i]
+    if c == '/' or c == '\\' or c == 0
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+priv def resolve_active_profile_json(profiles_dir: String, profiles_json_path: String) -> String
+  fallback = path.join(profiles_dir, "Default.json")
+  raw = fs.read_file(profiles_json_path)
+  if raw == nil
+    return fallback
+  end
+  parsed = json.parse(raw)
+  match parsed
+  when .err(_)
+    return fallback
+  when .ok(root)
+    idx_i64 = json.obj_get_i64(root, "ProfileIndex") ?? 0
+    if idx_i64 < 0
+      return fallback
+    end
+    list_opt = json.obj_get(root, "ProfilesList")
+    if list_opt == nil
+      return fallback
+    end
+    arr_opt = json.as_arr(list_opt)
+    if arr_opt == nil
+      return fallback
+    end
+    arr = arr_opt
+    idx = idx_i64.to_usize
+    if idx >= arr.len
+      return fallback
+    end
+    fname = json.obj_get_str(arr[idx], "Filename")
+    if fname == nil or !is_safe_profile_filename(fname)
+      return fallback
+    end
+    return path.join(profiles_dir, fname)
+  end
+end
+
+priv def str_list_equal_fold(a: Array[String], b: Array[String]) -> Bool
+  if a.len != b.len
+    return false
+  end
+  i: Usize = 0
+  while i < a.len
+    if !str.equal_fold(a[i], b[i])
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+def read_profile_enabled_mods(profile_json_path: String) -> res.Result[Array[String], String]
+  raw = fs.read_file(profile_json_path)
+  if raw == nil
+    return res.Result[Array[String], String].err("profile JSON not found: #{profile_json_path}")
+  end
+  root = json.parse(raw)?
+  em_opt = json.obj_get(root, "EnabledMods")
+  out = Array[String].new()
+  if em_opt == nil
+    return res.Result[Array[String], String].ok(out)
+  end
+  arr_opt = json.as_arr(em_opt)
+  if arr_opt == nil
+    return res.Result[Array[String], String].err("EnabledMods is not an array")
+  end
+  arr = arr_opt
+  i: Usize = 0
+  while i < arr.len
+    s = json.as_str(arr[i])
+    if s != nil and s.len > 0
+      out.push(s)
+    end
+    i += 1
+  end
+  res.Result[Array[String], String].ok(out)
+end
+
+priv def default_profile_object(game_id: String, active_order: Array[String]) -> json.JsonValue
+  fields = Array[json.JsonField].new()
+  fields.push(json.JsonField.new("SettingsVersion", json.j_int(3)))
+
+  gfx = Array[json.JsonField].new()
+  if str.to_lower(game_id) == "sadx"
+    gfx.push(json.JsonField.new("HorizontalResolution", json.j_int(1280)))
+    gfx.push(json.JsonField.new("VerticalResolution", json.j_int(720)))
+    gfx.push(json.JsonField.new("EnableUIScaling", json.j_bool(true)))
+    gfx.push(json.JsonField.new("EnableForcedMipmapping", json.j_bool(true)))
+    gfx.push(json.JsonField.new("EnableForcedTextureFilter", json.j_bool(true)))
+    gfx.push(json.JsonField.new("ScreenMode", json.j_int(0)))
+    gfx.push(json.JsonField.new("ShowMouseInFullscreen", json.j_bool(false)))
+    gfx.push(json.JsonField.new("DisableBorderImage", json.j_bool(false)))
+    fields.push(json.JsonField.new("Graphics", json.j_obj(gfx)))
+
+    ctrl = Array[json.JsonField].new()
+    ctrl.push(json.JsonField.new("EnabledInputMod", json.j_bool(true)))
+    fields.push(json.JsonField.new("Controller", json.j_obj(ctrl)))
+
+    snd = Array[json.JsonField].new()
+    snd.push(json.JsonField.new("EnableBassMusic", json.j_bool(true)))
+    snd.push(json.JsonField.new("EnableBassSFX", json.j_bool(true)))
+    snd.push(json.JsonField.new("SEVolume", json.j_int(100)))
+    fields.push(json.JsonField.new("Sound", json.j_obj(snd)))
+
+    patches = Array[json.JsonField].new()
+    patches.push(json.JsonField.new("KeepCamSettings", json.j_bool(true)))
+    patches.push(json.JsonField.new("FixVertexColorRendering", json.j_bool(true)))
+    patches.push(json.JsonField.new("MaterialColorFix", json.j_bool(true)))
+    patches.push(json.JsonField.new("NodeLimit", json.j_bool(true)))
+    patches.push(json.JsonField.new("FOVFix", json.j_bool(true)))
+    patches.push(json.JsonField.new("SkyChaseResolutionFix", json.j_bool(true)))
+    patches.push(json.JsonField.new("Chaos2CrashFix", json.j_bool(true)))
+    patches.push(json.JsonField.new("ChunkSpecularFix", json.j_bool(true)))
+    patches.push(json.JsonField.new("E102NGonFix", json.j_bool(true)))
+    patches.push(json.JsonField.new("ChaoPanelFix", json.j_bool(true)))
+    patches.push(json.JsonField.new("PixelOffSetFix", json.j_bool(true)))
+    patches.push(json.JsonField.new("LightFix", json.j_bool(true)))
+    patches.push(json.JsonField.new("DisableCDCheck", json.j_bool(true)))
+    patches.push(json.JsonField.new("ExtendedSaveSupport", json.j_bool(true)))
+    patches.push(json.JsonField.new("CrashGuard", json.j_bool(true)))
+    fields.push(json.JsonField.new("Patches", json.j_obj(patches)))
+  else
+    gfx.push(json.JsonField.new("ScreenMode", json.j_int(1)))
+    gfx.push(json.JsonField.new("SelectedScreen", json.j_int(0)))
+    gfx.push(json.JsonField.new("HorizontalResolution", json.j_int(1280)))
+    gfx.push(json.JsonField.new("VerticalResolution", json.j_int(720)))
+    gfx.push(json.JsonField.new("EnablePauseOnInactive", json.j_bool(true)))
+    gfx.push(json.JsonField.new("EnableCustomWindow", json.j_bool(false)))
+    gfx.push(json.JsonField.new("CustomWindowWidth", json.j_int(1280)))
+    gfx.push(json.JsonField.new("CustomWindowHeight", json.j_int(720)))
+    gfx.push(json.JsonField.new("EnableResizableWindow", json.j_bool(true)))
+    gfx.push(json.JsonField.new("StretchToWindow", json.j_bool(false)))
+    gfx.push(json.JsonField.new("SkipIntro", json.j_bool(false)))
+    gfx.push(json.JsonField.new("DisableBorderImage", json.j_bool(false)))
+    fields.push(json.JsonField.new("Graphics", json.j_obj(gfx)))
+
+    patches = Array[json.JsonField].new()
+    patches.push(json.JsonField.new("FramerateLimiter", json.j_bool(true)))
+    patches.push(json.JsonField.new("DisableExitPrompt", json.j_bool(true)))
+    patches.push(json.JsonField.new("SyncLoad", json.j_bool(true)))
+    patches.push(json.JsonField.new("ExtendVertexBuffer", json.j_bool(true)))
+    patches.push(json.JsonField.new("EnvMapFix", json.j_bool(true)))
+    patches.push(json.JsonField.new("ScreenFadeFix", json.j_bool(true)))
+    patches.push(json.JsonField.new("CECarFix", json.j_bool(true)))
+    patches.push(json.JsonField.new("ParticlesFix", json.j_bool(true)))
+    fields.push(json.JsonField.new("Patches", json.j_obj(patches)))
+  end
+
+  dbg = Array[json.JsonField].new()
+  dbg.push(json.JsonField.new("EnableDebugConsole", json.j_bool(false)))
+  dbg.push(json.JsonField.new("EnableDebugScreen", json.j_bool(false)))
+  dbg.push(json.JsonField.new("EnableDebugFile", json.j_bool(false)))
+  dbg.push(json.JsonField.new("EnableDebugCrashLog", json.j_bool(true)))
+  fields.push(json.JsonField.new("DebugSettings", json.j_obj(dbg)))
+
+  ts = Array[json.JsonField].new()
+  ts.push(json.JsonField.new("GameTextLanguage", json.j_int(1)))
+  ts.push(json.JsonField.new("GameVoiceLanguage", json.j_int(1)))
+  fields.push(json.JsonField.new("TestSpawn", json.j_obj(ts)))
+
+  em = Array[json.JsonValue].new()
+  i: Usize = 0
+  while i < active_order.len
+    em.push(json.j_str(active_order[i]))
+    i += 1
+  end
+  fields.push(json.JsonField.new("EnabledMods", json.j_arr(em)))
+  json.j_obj(fields)
+end
+
+def sync_loader_profile_json(game_id: String, mods_dir: String, active_order: Array[String]) -> res.Result[String, String]
+  if mods_dir.len == 0
+    return res.Result[String, String].err("no mods directory configured")
+  end
+  if loader_spec(game_id) == nil
+    return res.Result[String, String].err("unsupported game id: #{game_id}")
+  end
+
+  loader_dir = resolve_child_ci(mods_dir, ".modloader", true)
+  profiles_dir = resolve_child_ci(loader_dir, "profiles", true)
+  if !fs.mkdir_all(profiles_dir)
+    return res.Result[String, String].err("failed to create profiles directory: #{profiles_dir}")
+  end
+
+  profiles_json_path = resolve_child_ci(profiles_dir, "Profiles.json", false)
+  active_json_path = path.join(profiles_dir, "Default.json")
+
+  if fs.is_file(profiles_json_path)
+    raw_idx = fs.read_file(profiles_json_path)
+    if raw_idx == nil
+      return res.Result[String, String].err("failed to read Profiles.json")
+    end
+    idx_res = json.parse(raw_idx)
+    match idx_res
+    when .err(e)
+      return res.Result[String, String].err("invalid Profiles.json: #{e}")
+    when .ok(idx_root)
+      pidx_i64 = json.obj_get_i64(idx_root, "ProfileIndex") ?? 0
+      plist_opt = json.obj_get(idx_root, "ProfilesList")
+      if pidx_i64 < 0 or plist_opt == nil
+        return res.Result[String, String].err("Profiles.json missing valid ProfileIndex/ProfilesList")
+      end
+      parr_opt = json.as_arr(plist_opt)
+      if parr_opt == nil or pidx_i64.to_usize >= parr_opt.len
+        return res.Result[String, String].err("Profiles.json ProfileIndex out of range")
+      end
+      fname = json.obj_get_str(parr_opt[pidx_i64.to_usize], "Filename")
+      if fname == nil or !is_safe_profile_filename(fname)
+        return res.Result[String, String].err("Profiles.json contains unsafe Filename")
+      end
+      active_json_path = path.join(profiles_dir, fname)
+    end
+  else
+    entry = Array[json.JsonField].new()
+    entry.push(json.JsonField.new("Name", json.j_str("Default")))
+    entry.push(json.JsonField.new("Filename", json.j_str("Default.json")))
+    plist = Array[json.JsonValue].new()
+    plist.push(json.j_obj(entry))
+    pidx_fields = Array[json.JsonField].new()
+    pidx_fields.push(json.JsonField.new("ProfileIndex", json.j_int(0)))
+    pidx_fields.push(json.JsonField.new("ProfilesList", json.j_arr(plist)))
+    idx_text = json.stringify(json.j_obj(pidx_fields)) + "\n"
+    if !fs.write_file(profiles_json_path, idx_text)
+      return res.Result[String, String].err("failed to write Profiles.json")
+    end
+  end
+
+  out_obj = default_profile_object(game_id, active_order)
+  if fs.is_file(active_json_path)
+    raw_prof = fs.read_file(active_json_path)
+    if raw_prof == nil
+      return res.Result[String, String].err("failed to read profile JSON: #{active_json_path}")
+    end
+    prof_root = json.parse(raw_prof)?
+    existing_fields_opt = json.as_obj(prof_root)
+    if existing_fields_opt == nil
+      return res.Result[String, String].err("profile JSON root must be an object")
+    end
+    existing_fields = existing_fields_opt
+    updated_fields = Array[json.JsonField].new()
+    replaced = false
+    em_arr = Array[json.JsonValue].new()
+    ei: Usize = 0
+    while ei < active_order.len
+      em_arr.push(json.j_str(active_order[ei]))
+      ei += 1
+    end
+    fi: Usize = 0
+    while fi < existing_fields.len
+      f = existing_fields[fi]
+      if f.key == "EnabledMods"
+        updated_fields.push(json.JsonField.new("EnabledMods", json.j_arr(em_arr)))
+        replaced = true
+      else
+        updated_fields.push(f)
+      end
+      fi += 1
+    end
+    if !replaced
+      updated_fields.push(json.JsonField.new("EnabledMods", json.j_arr(em_arr)))
+    end
+    out_obj = json.j_obj(updated_fields)
+  end
+
+  out_text = json.stringify(out_obj) + "\n"
+  if !fs.write_file(active_json_path, out_text)
+    return res.Result[String, String].err("failed to write profile JSON: #{active_json_path}")
+  end
+  res.Result[String, String].ok(active_json_path)
+end
+
+priv def mode_str_enables_native(mode_str: String) -> Bool
+  i: Usize = 0
+  while i < mode_str.len
+    if mode_str[i] == 'n'
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+priv def dll_name_list_matches(names_str: String, target_stem: String) -> Bool
+  start: Usize = 0
+  i: Usize = 0
+  while i <= names_str.len
+    if i == names_str.len or names_str[i] == ','
+      if i > start
+        tok = str.trim(names_str.slice(start, i).to_string)
+        if tok == target_stem or tok == target_stem + ".dll"
+          return true
+        end
+      end
+      start = i + 1
+    end
+    i += 1
+  end
+  false
+end
+
+priv def override_val_enables_native(val: String, target_stem: String) -> Bool
+  start: Usize = 0
+  i: Usize = 0
+  while i <= val.len
+    if i == val.len or val[i] == ';'
+      if i > start
+        part = str.trim(val.slice(start, i).to_string)
+        eq_pos = str.index_of(part, "=")
+        if eq_pos != nil
+          names = part.slice(0, eq_pos).to_string
+          modes = str.trim(part.slice(eq_pos + 1, part.len).to_string)
+          if dll_name_list_matches(names, target_stem) and mode_str_enables_native(modes)
+            return true
+          end
+        end
+      end
+      start = i + 1
+    end
+    i += 1
+  end
+  false
+end
+
+def launch_options_override_dll(opts: String, dll_stem: String) -> Bool
+  lower = str.to_lower(opts)
+  stem = str.to_lower(dll_stem)
+  needle = "winedlloverrides="
+  pos: Usize = 0
+  while pos < lower.len
+    rem = lower.slice(pos, lower.len).to_string
+    rel = str.index_of(rem, needle)
+    if rel == nil
+      return false
+    end
+    vstart = pos + rel + needle.len
+    if vstart >= lower.len
+      return false
+    end
+    val = ""
+    if lower[vstart] == '"'
+      qstart = vstart + 1
+      qend = qstart
+      while qend < lower.len and lower[qend] != '"'
+        qend += 1
+      end
+      val = lower.slice(qstart, qend).to_string
+      pos = qend + 1
+    else
+      vend = vstart
+      while vend < lower.len and !str.is_space(lower[vend])
+        vend += 1
+      end
+      val = lower.slice(vstart, vend).to_string
+      pos = vend
+    end
+    if override_val_enables_native(val, stem)
+      return true
+    end
+  end
+  false
+end
+
+def check_steam_launch_options(app_id: String, dll_stem: String) -> String
+  roots = steam.steam_root_candidates()
+  saw_any = false
+  ri: Usize = 0
+  while ri < roots.len
+    udir = path.join(roots[ri], "userdata")
+    if fs.is_dir(udir)
+      listing = fs.list_dir(udir)
+      match listing
+      when .ok(entries)
+        ei: Usize = 0
+        while ei < entries.len
+          e = entries[ei]
+          if e.name != "." and e.name != ".."
+            lcfg = path.join(path.join(path.join(udir, e.name), "config"), "localconfig.vdf")
+            if fs.is_file(lcfg)
+              txt = fs.read_file(lcfg)
+              if txt != nil
+                saw_any = true
+                opts = steam.parse_launch_options_for_app(txt, app_id)
+                if opts != nil and launch_options_override_dll(opts, dll_stem)
+                  return "ok"
+                end
+              end
+            end
+          end
+          ei += 1
+        end
+      when .err(_)
+      end
+    end
+    ri += 1
+  end
+  if saw_any
+    return "missing"
+  end
+  "unknown"
+end
+
+def inspect_loader(game_id: String, install_dir: String, mods_dir: String, active_order: Array[String]) -> LoaderStatus
+  spec_opt = loader_spec(game_id)
+  if spec_opt == nil or install_dir.len == 0 or mods_dir.len == 0
+    return LoaderStatus.new(false, false, "", "", "", "", "", "", "", false, "unknown")
+  end
+  spec = spec_opt
+  loader_dir = resolve_child_ci(mods_dir, ".modloader", true)
+  loader_dll = resolve_child_ci(loader_dir, spec.loader_dll_name, false)
+  ver_path = resolve_child_ci(loader_dir, spec.version_file, false)
+  target_dir = resolve_target_dll_dir(game_id, install_dir)
+  target_dll = resolve_child_ci(target_dir, spec.target_dll_name, false)
+  backup_dll = resolve_child_ci(target_dir, spec.backup_dll_name, false)
+  profiles_dir = resolve_child_ci(loader_dir, "profiles", true)
+  profiles_json = resolve_child_ci(profiles_dir, "Profiles.json", false)
+  active_profile = resolve_active_profile_json(profiles_dir, profiles_json)
+
+  has_loader_dll = fs.is_file(loader_dll)
+  has_backup_dll = fs.is_file(backup_dll)
+  has_target_dll = fs.is_file(target_dll)
+  installed = has_loader_dll and has_backup_dll and has_target_dll
+  partial = !installed and (has_loader_dll or has_backup_dll)
+
+  ver = ""
+  if fs.is_file(ver_path)
+    vr = fs.read_file(ver_path)
+    if vr != nil
+      ver = str.trim(vr)
+    end
+  end
+
+  synced = false
+  if fs.is_file(profiles_json) and fs.is_file(active_profile)
+    em_res = read_profile_enabled_mods(active_profile)
+    match em_res
+    when .ok(existing)
+      synced = str_list_equal_fold(existing, active_order)
+    when .err(_)
+      synced = false
+    end
+  end
+
+  lopt = check_steam_launch_options(spec.app_id, spec.override_stem)
+  LoaderStatus.new(
+    installed,
+    partial,
+    ver,
+    loader_dir,
+    loader_dll,
+    target_dll,
+    backup_dll,
+    profiles_json,
+    active_profile,
+    synced,
+    lopt
+  )
+end
+
+priv def find_7z_tool() -> String?
+  if process.look_path("7z") != nil
+    return "7z"
+  end
+  if process.look_path("7zz") != nil
+    return "7zz"
+  end
+  if process.look_path("7za") != nil
+    return "7za"
+  end
+  nil
+end
+
+priv def cleanup_path(p: String) -> Void
+  _ = fs.remove_all(p)
+end
+
+def install_loader_from_archive(game_id: String, install_dir: String, mods_dir: String, archive_path: String) -> res.Result[String, String]
+  spec_opt = loader_spec(game_id)
+  if spec_opt == nil
+    return res.Result[String, String].err("unsupported game id: #{game_id}")
+  end
+  spec = spec_opt
+  if install_dir.len == 0 or !fs.is_dir(install_dir)
+    return res.Result[String, String].err("game install directory not found")
+  end
+  if archive_path.len == 0 or !fs.is_file(archive_path)
+    return res.Result[String, String].err("loader archive not found: #{archive_path}")
+  end
+  tool_opt = find_7z_tool()
+  if tool_opt == nil
+    return res.Result[String, String].err("system 7z/7zz/7za is required to extract the mod loader archive")
+  end
+  tool = tool_opt
+
+  target_dir = resolve_target_dll_dir(game_id, install_dir)
+  if !fs.is_dir(target_dir)
+    return res.Result[String, String].err("expected game DLL directory not found: #{target_dir}")
+  end
+  target_dll = resolve_child_ci(target_dir, spec.target_dll_name, false)
+  backup_dll = resolve_child_ci(target_dir, spec.backup_dll_name, false)
+  if !fs.is_file(target_dll) and !fs.is_file(backup_dll)
+    return res.Result[String, String].err("stock #{spec.target_dll_name} not found in #{target_dir}")
+  end
+
+  stage_dir = path.join(fs.temp_dir(), "samm_loader_stage_#{process.pid()}_#{spec.game_id}")
+  _ = fs.remove_all(stage_dir)
+  if !fs.mkdir_all(stage_dir)
+    return res.Result[String, String].err("failed to create temporary staging directory")
+  end
+  defer cleanup_path(stage_dir)
+
+  args = Array[String].new()
+  args.push("x")
+  args.push("-y")
+  args.push("-bb0")
+  args.push("-bd")
+  args.push("-o#{stage_dir}")
+  args.push("--")
+  args.push(archive_path)
+
+  out_res = process.capture(tool, args)
+  match out_res
+  when .err(e)
+    return res.Result[String, String].err("failed to run #{tool}: #{e}")
+  when .ok(out)
+    if out.status != 0
+      detail = str.trim(out.stderr)
+      if detail.len == 0
+        detail = str.trim(out.stdout)
+      end
+      if detail.len > 160
+        detail = detail.slice(0, 160).to_string
+      end
+      if detail.len > 0
+        return res.Result[String, String].err("#{tool} failed: #{detail}")
+      end
+      return res.Result[String, String].err("#{tool} exited with status #{out.status}")
+    end
+  end
+
+  staged_dll = resolve_child_ci(stage_dir, spec.loader_dll_name, false)
+  if !fs.is_file(staged_dll) or fs.is_symlink(staged_dll)
+    return res.Result[String, String].err("archive does not contain #{spec.loader_dll_name}")
+  end
+
+  loader_dir = resolve_child_ci(mods_dir, ".modloader", true)
+  _ = archive.copy_dir_contents_safe(stage_dir, loader_dir)?
+
+  installed_loader_dll = resolve_child_ci(loader_dir, spec.loader_dll_name, false)
+  if !fs.is_file(installed_loader_dll)
+    return res.Result[String, String].err("failed to stage #{spec.loader_dll_name} into #{loader_dir}")
+  end
+
+  # Never overwrite an existing stock *_orig.dll backup during upgrades.
+  if !fs.is_file(backup_dll)
+    _ = archive.copy_single_file_safe(target_dll, backup_dll)?
+    orig_sz = fs.file_size(target_dll) ?? -1
+    bak_sz = fs.file_size(backup_dll) ?? -2
+    if orig_sz <= 0 or orig_sz != bak_sz
+      _ = fs.remove(backup_dll)
+      return res.Result[String, String].err("backup verification failed for #{spec.backup_dll_name}")
+    end
+  end
+
+  tmp_target = target_dll + ".samm_tmp"
+  _ = fs.remove(tmp_target)
+  _ = archive.copy_single_file_safe(installed_loader_dll, tmp_target)?
+  if !fs.rename(tmp_target, target_dll)
+    _ = fs.remove(tmp_target)
+    return res.Result[String, String].err("failed to replace #{spec.target_dll_name}")
+  end
+
+  ver = "installed"
+  ver_file = resolve_child_ci(loader_dir, spec.version_file, false)
+  if fs.is_file(ver_file)
+    vr = fs.read_file(ver_file)
+    if vr != nil and str.trim(vr).len > 0
+      ver = str.trim(vr)
+    end
+  end
+  res.Result[String, String].ok(ver)
+end
+
+def install_loader_online(game_id: String, install_dir: String, mods_dir: String) -> res.Result[String, String]
+  spec_opt = loader_spec(game_id)
+  if spec_opt == nil
+    return res.Result[String, String].err("unsupported game id: #{game_id}")
+  end
+  spec = spec_opt
+  if process.look_path("curl") == nil
+    return res.Result[String, String].err("curl not found; download #{spec.download_url} and pass --archive <path>")
+  end
+  if find_7z_tool() == nil
+    return res.Result[String, String].err("system 7z/7zz/7za not found; install p7zip/7zip first")
+  end
+
+  tmp_arc = path.join(fs.temp_dir(), "samm_loader_#{process.pid()}_#{spec.game_id}.7z")
+  _ = fs.remove(tmp_arc)
+  defer cleanup_path(tmp_arc)
+
+  args = Array[String].new()
+  args.push("-fSL")
+  args.push("--proto")
+  args.push("=https")
+  args.push("--tlsv1.2")
+  args.push("--max-time")
+  args.push("60")
+  args.push("-o")
+  args.push(tmp_arc)
+  args.push(spec.download_url)
+
+  out_res = process.capture("curl", args)
+  match out_res
+  when .err(e)
+    return res.Result[String, String].err("failed to run curl: #{e}")
+  when .ok(out)
+    if out.status != 0
+      detail = str.trim(out.stderr)
+      if detail.len > 160
+        detail = detail.slice(0, 160).to_string
+      end
+      if detail.len > 0
+        return res.Result[String, String].err("download failed: #{detail}")
+      end
+      return res.Result[String, String].err("curl exited with status #{out.status}")
+    end
+  end
+
+  install_loader_from_archive(game_id, install_dir, mods_dir, tmp_arc)
+end
+
+def uninstall_loader(game_id: String, install_dir: String, mods_dir: String) -> res.Result[Bool, String]
+  spec_opt = loader_spec(game_id)
+  if spec_opt == nil
+    return res.Result[Bool, String].err("unsupported game id: #{game_id}")
+  end
+  spec = spec_opt
+  target_dir = resolve_target_dll_dir(game_id, install_dir)
+  target_dll = resolve_child_ci(target_dir, spec.target_dll_name, false)
+  backup_dll = resolve_child_ci(target_dir, spec.backup_dll_name, false)
+
+  if !fs.is_file(backup_dll)
+    return res.Result[Bool, String].err("stock backup #{spec.backup_dll_name} not found; refusing to remove loader")
+  end
+
+  tmp_restore = target_dll + ".samm_restore"
+  _ = fs.remove(tmp_restore)
+  _ = archive.copy_single_file_safe(backup_dll, tmp_restore)?
+  orig_sz = fs.file_size(backup_dll) ?? -1
+  rest_sz = fs.file_size(tmp_restore) ?? -2
+  if orig_sz <= 0 or orig_sz != rest_sz
+    _ = fs.remove(tmp_restore)
+    return res.Result[Bool, String].err("restore verification failed for #{spec.target_dll_name}")
+  end
+  if !fs.rename(tmp_restore, target_dll)
+    _ = fs.remove(tmp_restore)
+    return res.Result[Bool, String].err("failed to restore #{spec.target_dll_name}")
+  end
+  _ = fs.remove(backup_dll)
+
+  loader_dir = resolve_child_ci(mods_dir, ".modloader", true)
+  loader_dll = resolve_child_ci(loader_dir, spec.loader_dll_name, false)
+  if fs.is_file(loader_dll)
+    _ = fs.remove(loader_dll)
+  end
+  ver_file = resolve_child_ci(loader_dir, spec.version_file, false)
+  if fs.is_file(ver_file)
+    _ = fs.remove(ver_file)
+  end
+  res.Result[Bool, String].ok(true)
+end

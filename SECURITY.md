@@ -2,14 +2,14 @@
 
 ## Scope
 
-samm-linux manages local INI files, profile files, and mod directories for user-owned game installs. It is designed to operate without:
+samm-linux manages local mod folders, profile JSON files under `mods/.modloader/profiles/`, and legacy INI files for user-owned game installs. It is designed to operate without:
 
 - `ptrace` attachment or debugging hooks
-- external memory injection or binary patching
-- automatic modification of Steam configuration files
+- automatic modification of Steam configuration files (`localconfig.vdf` is read-only)
+- silent or background network requests (mod loader downloads run only when triggered explicitly by the user via `install-loader` or the `Install Loader` button, using HTTPS-only `curl`)
 - bundled third-party executables or proprietary DLLs
 
-Profile names and game identifiers are validated to reject path separators, `..` segments, and NUL bytes so profile reads and writes stay within the configured profiles directory.
+Profile names, game identifiers, and `Profiles.json` `Filename` entries are validated to reject path separators, `..` segments, and NUL bytes so profile reads and writes stay within the configured directory. Loader installs back up stock `Data_DLL.dll` / `CHRMODELS.dll` to `*_orig.dll` once and refuse to overwrite an existing backup on upgrade.
 
 ## Reporting a Vulnerability
 

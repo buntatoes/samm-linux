@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 buntatoes
 #
-# Native hlgui desktop interface for samm-linux (Sonic Adventure 2).
+# Native hlgui desktop interface for samm-linux (SA2 & SADX).
 # Custom Speed Ring dark palette (cobalt blue, gold, red on deep navy slate),
-# search/filter bar, canvas-drawn mod cards, SA2ModLoader.ini sync,
-# in-app ZIP installer modal, and copyable Steam Launch Options.
+# search/filter bar, canvas-drawn mod cards, loader install/status & profile sync,
+# in-app archive/folder importer modal, and copyable Steam Launch Options.
 
 import "std/env" as env
 import "std/fs" as fs
@@ -17,13 +17,14 @@ import "hlgui/app" as app
 import "hlgui/theme" as th
 import "hlgui/ui" as ui
 import "archive" as archive
+import "loader" as loader
 import "steam" as steam
 import "mods" as mods
 
 priv const gui_default_width: I32 = 1200
-priv const gui_default_height: I32 = 820
+priv const gui_default_height: I32 = 860
 priv const gui_default_profile: String = "default"
-priv const gui_max_conflicts_shown: Usize = 4
+priv const gui_max_conflicts_shown: Usize = 3
 
 priv const filter_all: I32 = 0
 priv const filter_enabled: I32 = 1
@@ -316,6 +317,10 @@ priv def open_folder_in_file_manager(dir_path: String) -> res.Result[String, Str
   res.Result[String, String].err("no file manager found (xdg-open/thunar)")
 end
 
+priv def empty_loader_status() -> loader.LoaderStatus
+  loader.LoaderStatus.new(false, false, "", "", "", "", "", "", "", false, "unknown")
+end
+
 class GuiState
   games: Array[steam.GameInstall]
   active_game_idx: I32
@@ -326,6 +331,7 @@ class GuiState
   current_mods_dir: String
   current_loader_ini: String
   loader_ini_status: String
+  loader_status: loader.LoaderStatus
   launch_hint: String
   search_query: String
   filter_mode: I32
@@ -347,6 +353,7 @@ class GuiState
     @current_mods_dir = ""
     @current_loader_ini = ""
     @loader_ini_status = "Missing"
+    @loader_status = empty_loader_status()
     @launch_hint = "WINEDLLOVERRIDES=\"DATA_DLL=n,b\" %command%"
     @search_query = ""
     @filter_mode = filter_all
@@ -400,7 +407,7 @@ class GuiState
 
   def active_launch_override() -> String
     if @active_game_idx == 1
-      return "WINEDLLOVERRIDES=\"d3d8=n,b\" %command%"
+      return "WINEDLLOVERRIDES=\"CHRMODELS=n,b\" %command%"
     end
     "WINEDLLOVERRIDES=\"DATA_DLL=n,b\" %command%"
   end
@@ -424,6 +431,14 @@ class GuiState
       @loader_ini_status = "Synced"
     else
       @loader_ini_status = "Pending"
+    end
+    if !@is_preview
+      g = self.find_active_game()
+      if g != nil
+        @loader_status = loader.inspect_loader(g.id, g.install_dir, g.mods_dir, @active_order)
+      else
+        @loader_status = empty_loader_status()
+      end
     end
   end
 
@@ -468,6 +483,7 @@ class GuiState
       @current_mods_dir = ""
       @current_loader_ini = ""
       @loader_ini_status = "Missing"
+      @loader_status = empty_loader_status()
       @launch_hint = self.active_launch_override()
       @mod_list = Array[mods.ModInfo].new()
       @conflicts = Array[mods.ModConflict].new()
@@ -510,7 +526,7 @@ class GuiState
     if !next_enabled
       state_lbl = "Disabled"
     end
-    self.persist_and_rescan("#{state_lbl} '#{m.folder}' (click Sync INI to apply to #{self.active_loader_ini_name()}).")
+    self.persist_and_rescan("#{state_lbl} '#{m.folder}' (click Sync to apply).")
   end
 
   def move_mod_idx(idx: I32, delta: I32) -> Void
@@ -565,17 +581,57 @@ class GuiState
 
   def do_sync_ini() -> Void
     ini_name = self.active_loader_ini_name()
-    if @current_loader_ini.len == 0
-      self.set_toast("No #{ini_name} path detected.", ui.ToastKind.warning)
+    if @current_loader_ini.len == 0 or @current_mods_dir.len == 0
+      self.set_toast("No #{self.active_game_short()} install detected.", ui.ToastKind.warning)
       return
+    end
+    jres = loader.sync_loader_profile_json(self.active_game_id(), @current_mods_dir, @active_order)
+    match jres
+    when .err(e)
+      self.set_toast("Profile JSON sync failed: #{e}", ui.ToastKind.error)
+      return
+    when .ok(_)
     end
     sres = mods.sync_loader_ini(@current_loader_ini, @active_order)
     match sres
     when .ok(_)
       self.refresh_loader_status()
-      self.set_toast("Synced #{@active_order.len} mod(s) to #{ini_name}.", ui.ToastKind.success)
+      self.set_toast("Synced #{@active_order.len} mod(s) to profile JSON and #{ini_name}.", ui.ToastKind.success)
     when .err(e)
-      self.set_toast("Sync failed: #{e}", ui.ToastKind.error)
+      self.set_toast("Legacy INI sync failed: #{e}", ui.ToastKind.error)
+    end
+  end
+
+  def do_install_loader() -> Void
+    g = self.find_active_game()
+    if g == nil
+      self.set_toast("No #{self.active_game_short()} Steam install detected.", ui.ToastKind.warning)
+      return
+    end
+    ires = loader.install_loader_online(g.id, g.install_dir, g.mods_dir)
+    match ires
+    when .ok(ver)
+      _ = loader.sync_loader_profile_json(g.id, g.mods_dir, @active_order)
+      self.refresh_loader_status()
+      self.set_toast("Installed #{self.active_game_short()} loader (#{ver}). Set Launch Options in Steam.", ui.ToastKind.success)
+    when .err(e)
+      self.set_toast("Loader install failed: #{e}", ui.ToastKind.error)
+    end
+  end
+
+  def do_uninstall_loader() -> Void
+    g = self.find_active_game()
+    if g == nil
+      self.set_toast("No #{self.active_game_short()} Steam install detected.", ui.ToastKind.warning)
+      return
+    end
+    ures = loader.uninstall_loader(g.id, g.install_dir, g.mods_dir)
+    match ures
+    when .ok(_)
+      self.refresh_loader_status()
+      self.set_toast("Restored stock DLL and removed #{self.active_game_short()} loader.", ui.ToastKind.info)
+    when .err(e)
+      self.set_toast("Restore failed: #{e}", ui.ToastKind.error)
     end
   end
 
@@ -739,6 +795,8 @@ priv def render_frame(u: Ptr[ui.Ui], frame: Ptr[app.AppFrame], st: GuiState) -> 
   pending_move_delta: I32 = 0
   pending_refresh = false
   pending_sync = false
+  pending_install_loader = false
+  pending_uninstall_loader = false
   pending_launch = false
   pending_copy = false
   pending_open_install = false
@@ -763,14 +821,31 @@ priv def render_frame(u: Ptr[ui.Ui], frame: Ptr[app.AppFrame], st: GuiState) -> 
   if conf_n > 0
     conf_accent = samm_red()
   end
-  sync_accent = u.theme.text_muted
-  sync_sub = "No #{st.active_loader_ini_name()}"
-  if st.loader_ini_status == "Synced"
-    sync_accent = samm_emerald()
-    sync_sub = "Matches active profile"
-  elsif st.loader_ini_status == "Pending"
+  sync_val = "Not Installed"
+  sync_accent = samm_red()
+  sync_sub = "Click Install Loader"
+  if st.loader_status.partial
+    sync_val = "Partial"
     sync_accent = samm_gold()
-    sync_sub = "Click Sync INI to apply"
+    sync_sub = "Check backup / reinstall"
+  elsif st.loader_status.installed
+    if !st.loader_status.profile_synced or st.loader_ini_status != "Synced"
+      sync_val = "Pending"
+      sync_accent = samm_gold()
+      sync_sub = "Click Sync to apply"
+    elsif st.loader_status.launch_opt_state == "missing"
+      sync_val = "Override"
+      sync_accent = samm_gold()
+      sync_sub = "Set Steam Launch Opt"
+    else
+      sync_val = "Ready"
+      sync_accent = samm_emerald()
+      if st.loader_status.version.len > 0
+        sync_sub = "v#{st.loader_status.version} | Profile synced"
+      else
+        sync_sub = "Profile synced"
+      end
+    end
   end
 
   card_gap: I32 = 10
@@ -779,7 +854,7 @@ priv def render_frame(u: Ptr[ui.Ui], frame: Ptr[app.AppFrame], st: GuiState) -> 
     stats.stat_card("INSTALLED", "#{total_n}", "Mod folders discovered", color.color_from_hex(0x60A5FA), card_w, 68)
     stats.stat_card("ENABLED", "#{on_n}", "Active in load order", samm_cobalt(), card_w, 68)
     stats.stat_card("CONFLICTS", "#{conf_n}", "Name or DLL collisions", conf_accent, card_w, 68)
-    stats.stat_card("LOADER INI", st.loader_ini_status, sync_sub, sync_accent, card_w, 68)
+    stats.stat_card("LOADER STATUS", sync_val, sync_sub, sync_accent, card_w, 68)
   end
 
   # Toolbar: live search, filter pills, actions
@@ -804,7 +879,7 @@ priv def render_frame(u: Ptr[ui.Ui], frame: Ptr[app.AppFrame], st: GuiState) -> 
     if tb.button("Open Folder")
       pending_open_folder = true
     end
-    if tb.accent_button("Sync INI")
+    if tb.accent_button("Sync")
       pending_sync = true
     end
     if tb.button("Refresh")
@@ -834,7 +909,7 @@ priv def render_frame(u: Ptr[ui.Ui], frame: Ptr[app.AppFrame], st: GuiState) -> 
       if st.current_mods_dir.len > 0
         lp.muted_label("Folder: #{truncate_text(st.current_mods_dir, 72)}")
       else
-        lp.muted_label("No SA2 install detected. Launch options and CLI remain available.")
+        lp.muted_label("No #{st.active_game_short()} install detected. Launch options and CLI remain available.")
       end
 
       scroll_h = body_h - 66
@@ -982,8 +1057,8 @@ priv def render_frame(u: Ptr[ui.Ui], frame: Ptr[app.AppFrame], st: GuiState) -> 
           sp.space(36)
           empty_r = sp.allocate(0, 88)
           canvas.canvas_fill_rounded_rect(&sp.canvas, empty_r, 10, color.color_from_hex(0x111A2C), 1, sp.theme.panel_border)
-          msg = "No Sonic Adventure 2 mods found in this directory."
-          sub = "Click '+ Install .zip' to add a mod archive safely."
+          msg = "No #{st.active_game_name()} mods found in this directory."
+          sub = "Click '+ Import' to add a mod archive or folder."
           if q_lower.len > 0 or st.filter_mode != filter_all
             msg = "No mods match your current search or filter."
             sub = "Clear the search box or switch back to 'All'."
@@ -1113,7 +1188,41 @@ priv def render_frame(u: Ptr[ui.Ui], frame: Ptr[app.AppFrame], st: GuiState) -> 
       end
 
       rp.separator()
-      rp.subheading("Steam Launch Options")
+      rp.subheading("Mod Loader & Steam Launch")
+      rp.hstack(26, 8) do |lsr|
+        if st.loader_status.installed
+          lv = "Loader Installed"
+          if st.loader_status.version.len > 0
+            lv = "Loader v#{st.loader_status.version}"
+          end
+          lsr.pill_tag(lv, color.rgba(34, 197, 94, 34), color.color_from_hex(0x86EFAC))
+        elsif st.loader_status.partial
+          lsr.pill_tag("Loader Partial", color.rgba(250, 204, 21, 34), samm_gold())
+        else
+          lsr.pill_tag("Loader Missing", color.rgba(239, 68, 68, 42), color.color_from_hex(0xFCA5A5))
+        end
+        if st.loader_status.launch_opt_state == "ok"
+          lsr.pill_tag("Override OK", color.rgba(34, 197, 94, 34), color.color_from_hex(0x86EFAC))
+        elsif st.loader_status.launch_opt_state == "missing"
+          lsr.pill_tag("Override Missing", color.rgba(250, 204, 21, 34), samm_gold())
+        else
+          lsr.pill_tag("Override Unchecked", color.rgba(148, 163, 184, 30), rp.theme.text_muted)
+        end
+      end
+      rp.hstack(32, 8) do |ldr_btns|
+        inst_lbl = "Install Loader"
+        if st.loader_status.installed
+          inst_lbl = "Update Loader"
+        end
+        if ldr_btns.button(inst_lbl)
+          pending_install_loader = true
+        end
+        if st.loader_status.installed or st.loader_status.partial
+          if ldr_btns.button("Restore DLL")
+            pending_uninstall_loader = true
+          end
+        end
+      end
       opt_r = rp.allocate(0, 34)
       canvas.canvas_fill_rounded_rect(&rp.canvas, opt_r, 6, rp.theme.input_bg, 1, rp.theme.panel_border)
       canvas.canvas_draw_text_px(&rp.canvas, opt_r.x + 10, opt_r.y + 10, truncate_text(st.active_launch_override(), 48), 11, true, samm_gold())
@@ -1235,6 +1344,14 @@ priv def render_frame(u: Ptr[ui.Ui], frame: Ptr[app.AppFrame], st: GuiState) -> 
     st.do_sync_ini()
     changed = true
   end
+  if pending_install_loader
+    st.do_install_loader()
+    changed = true
+  end
+  if pending_uninstall_loader
+    st.do_uninstall_loader()
+    changed = true
+  end
   if pending_switch_game >= 0
     st.active_game_idx = pending_switch_game
     st.reload_game()
@@ -1273,7 +1390,7 @@ def run_gui() -> I32
   end
 
   st = GuiState.new(false)
-  cfg = app.app_config_default("SAMM Linux - SA2 & SADX").with_size(gui_default_width, gui_default_height).with_theme(samm_theme())
+  cfg = app.app_config_default("SAMM Linux - SA2 & SADX").with_size(gui_default_width, gui_default_height).with_theme(samm_theme()).with_app_id("samm-linux")
   cfg.style = samm_style()
 
   on_frame = fn(u: Ptr[ui.Ui], frame: Ptr[app.AppFrame]) -> Void do
@@ -1292,6 +1409,7 @@ def render_preview_ppm(ppm_path: String) -> Bool
   st.current_mods_dir = "/SteamLibrary/steamapps/common/Sonic Adventure 2/mods"
   st.current_loader_ini = "/SteamLibrary/steamapps/common/Sonic Adventure 2/mods/SA2ModLoader.ini"
   st.loader_ini_status = "Pending"
+  st.loader_status = loader.LoaderStatus.new(true, false, "334", "", "", "", "", "", "", false, "ok")
   st.active_order.push("sa2-render-fix")
   st.active_order.push("chao-world-ext")
   st.active_order.push("hd-gui-overhaul")
@@ -1307,7 +1425,7 @@ def render_preview_ppm(ppm_path: String) -> Bool
   st.toast_kind = ui.ToastKind.info
   st.status_line = "Loaded 5 mod(s) for Sonic Adventure 2 (1 conflict(s))."
 
-  cfg = app.app_config_default("SAMM Linux - SA2 & SADX").with_size(gui_default_width, gui_default_height).with_theme(samm_theme()).with_max_frames(1)
+  cfg = app.app_config_default("SAMM Linux - SA2 & SADX").with_size(gui_default_width, gui_default_height).with_theme(samm_theme()).with_max_frames(1).with_app_id("samm-linux")
   cfg.style = samm_style()
   res = app.app_render_headless_ppm(cfg, ppm_path, fn(u: Ptr[ui.Ui], frame: Ptr[app.AppFrame]) -> Void do
     render_frame(u, frame, st)

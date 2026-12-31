@@ -97,9 +97,8 @@ def test_steam_vdf_and_candidates() -> Void
 
   sadx = steam.GameInstall.new("sadx", "71250", "Sonic Adventure DX", "/g/sadx", "/g/sadx/mods", "/p/71250", "/g/sadx/mods/SADXModLoader.ini")
   sa2 = steam.GameInstall.new("sa2", "213610", "Sonic Adventure 2", "/g/sa2", "/g/sa2/mods", "/p/213610", "/g/sa2/mods/SA2ModLoader.ini")
-  test.assert_eq_str(steam.launch_option_hint(sadx), "WINEDLLOVERRIDES=\"d3d8=n,b\" %command%", "sadx launch option hint")
-  test.assert(steam.launch_option_hint(sa2).len > 0, "sa2 launch option hint non-empty")
-  test.assert_eq_str(steam.launch_option_hint(sa2), "WINEDLLOVERRIDES=\"DATA_DLL=n,b\" %command% (for SA2ModLoader placed in resource/gd_PC/DLL/; add manually in Steam Launch Options)", "sa2 launch option hint")
+  test.assert_eq_str(steam.launch_option_hint(sadx), "WINEDLLOVERRIDES=\"CHRMODELS=n,b\" %command%", "sadx launch option hint")
+  test.assert_eq_str(steam.launch_option_hint(sa2), "WINEDLLOVERRIDES=\"DATA_DLL=n,b\" %command%", "sa2 launch option hint")
 end
 
 def test_steam_discover_games_fixture() -> Void

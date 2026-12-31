@@ -4,16 +4,17 @@
 
 An unofficial, clean-room Linux mod manager written in **H** for **Sonic Adventure DX** (Steam App ID `71250`) and **Sonic Adventure 2** (Steam App ID `213610`).
 
-samm-linux reads and writes standard `mod.ini` and `*ModLoader.ini` layouts directly on Linux, without requiring a Windows desktop runtime inside Proton just to enable, reorder, or organize mods.
+samm-linux manages `mod.ini`, legacy `*ModLoader.ini`, and `mods/.modloader/profiles/` JSON layouts directly on Linux, without requiring a Windows desktop runtime inside Proton just to enable, reorder, or organize mods.
 
-> **Disclaimer:** samm-linux is an unofficial fan-made utility. It is not affiliated with, sponsored by, or endorsed by SEGA or X-Hax. This repository ships no game assets, no trademarked logos, and no proprietary DLL files. You must provide your own legally owned game installations and mod loader files.
+> **Disclaimer:** samm-linux is an unofficial fan-made utility. It is not affiliated with, sponsored by, or endorsed by SEGA or X-Hax. This repository ships no game assets, no trademarked logos, and no mod loader or proprietary DLL files. You must provide your own legally owned game installations.
 
 ## Design Goals
 
-- Written in pure H with zero `ptrace` attachment, zero memory injection, and zero game-code hooking.
-- Discovers Steam library folders and Proton prefixes through standard XDG and `$HOME` paths without modifying Steam configuration files.
-- Keeps mod load-order management, conflict detection, and profile persistence deterministic and INI-compatible.
-- Prints Proton `WINEDLLOVERRIDES` guidance for the user to apply manually in Steam Launch Options.
+- Written in pure H with zero `ptrace` attachment and zero bundled third-party DLLs.
+- Discovers Steam library folders and Proton prefixes through standard XDG and `$HOME` paths, reading `localconfig.vdf` read-only to check `WINEDLLOVERRIDES` without modifying Steam configuration files.
+- Keeps mod load-order management, conflict detection, and profile persistence deterministic across `mods/.modloader/profiles/` JSON and legacy `*ModLoader.ini`.
+- Supports explicit user-triggered installation, updates, and stock DLL restoration for the official X-Hax `sa2-mod-loader` and `sadx-mod-loader` releases (backing up stock `Data_DLL.dll` / `CHRMODELS.dll` before replacing them).
+- Shows Proton `WINEDLLOVERRIDES` guidance (`DATA_DLL=n,b` for SA2, `CHRMODELS=n,b` for SADX) for the user to apply manually in Steam Launch Options.
 
 ## Install
 

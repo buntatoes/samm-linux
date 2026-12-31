@@ -424,6 +424,33 @@ priv def copy_dir_recursive(
   res.Result[Bool, String].ok(true)
 end
 
+def copy_dir_contents_safe(src_dir: String, dst_dir: String) -> res.Result[Bool, String]
+  if src_dir.len == 0 or !fs.is_dir(src_dir)
+    return res.Result[Bool, String].err("source directory does not exist: #{src_dir}")
+  end
+  if fs.is_symlink(src_dir)
+    return res.Result[Bool, String].err("refusing to copy symlink directory")
+  end
+  buf = Heap.alloc_slice[U8](copy_buf_bytes)
+  defer Heap.free_slice(buf)
+  count: Usize = 0
+  total: U64 = 0
+  copy_dir_recursive(src_dir, dst_dir, buf, &count, &total)
+end
+
+def copy_single_file_safe(src_file: String, dst_file: String) -> res.Result[Bool, String]
+  if src_file.len == 0 or !fs.is_file(src_file) or fs.is_symlink(src_file)
+    return res.Result[Bool, String].err("source file missing or unsafe: #{src_file}")
+  end
+  if fs.is_symlink(dst_file)
+    return res.Result[Bool, String].err("refusing to overwrite symlink: #{dst_file}")
+  end
+  buf = Heap.alloc_slice[U8](copy_buf_bytes)
+  defer Heap.free_slice(buf)
+  _ = copy_file_bounded(src_file, dst_file, buf, 0)?
+  res.Result[Bool, String].ok(true)
+end
+
 def install_mod_folder(src_dir: String, mods_dir: String) -> res.Result[String, String]
   if src_dir.len == 0 or !fs.is_dir(src_dir)
     return res.Result[String, String].err("selected mod folder does not exist")

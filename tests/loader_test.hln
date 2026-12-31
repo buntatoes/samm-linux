@@ -1,0 +1,197 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 buntatoes
+#
+# Unit tests for mod loader inspection, profile JSON sync, Steam LaunchOptions
+# parsing, archive-based install/upgrade backup safety, and DLL restore.
+
+import "std/fs" as fs
+import "std/json" as json
+import "std/path" as path
+import "std/process" as process
+import "std/result" as res
+import "std/test" as t
+import "loader" as loader
+import "steam" as steam
+
+priv def make_tmp_dir(tag: String) -> String
+  d = path.join(fs.temp_dir(), "samm_loader_test_#{process.pid()}_#{tag}")
+  _ = fs.remove_all(d)
+  _ = fs.mkdir_all(d)
+  d
+end
+
+def test_parse_launch_options_and_override_match() -> Void
+  vdf = "\"UserLocalConfigStore\"\n{\n\t\"Software\"\n\t{\n\t\t\"Valve\"\n\t\t{\n\t\t\t\"Steam\"\n\t\t\t{\n\t\t\t\t\"apps\"\n\t\t\t\t{\n\t\t\t\t\t\"213610\"\n\t\t\t\t\t{\n\t\t\t\t\t\t\"LaunchOptions\"\t\t\"WINEDLLOVERRIDES=\\\"DATA_DLL=n,b\\\" %command%\"\n\t\t\t\t\t}\n\t\t\t\t\t\"71250\"\n\t\t\t\t\t{\n\t\t\t\t\t\t\"LaunchOptions\"\t\t\"WINEDLLOVERRIDES=\\\"d3d8,chrmodels=b,n\\\" %command%\"\n\t\t\t\t\t}\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t}\n}\n"
+  sa2_opts = steam.parse_launch_options_for_app(vdf, "213610")
+  t.assert(sa2_opts != nil, "found SA2 LaunchOptions")
+  sa2_s = sa2_opts ?? ""
+  t.assert(loader.launch_options_override_dll(sa2_s, "data_dll"), "SA2 DATA_DLL=n,b matches")
+  t.assert(!loader.launch_options_override_dll(sa2_s, "chrmodels"), "SA2 opts do not match chrmodels")
+
+  sadx_opts = steam.parse_launch_options_for_app(vdf, "71250")
+  t.assert(sadx_opts != nil, "found SADX LaunchOptions")
+  sadx_s = sadx_opts ?? ""
+  t.assert(loader.launch_options_override_dll(sadx_s, "chrmodels"), "SADX comma list b,n matches")
+
+  t.assert(steam.parse_launch_options_for_app(vdf, "999999") == nil, "missing app returns nil")
+  t.assert(!loader.launch_options_override_dll("WINEDLLOVERRIDES=\"DATA_DLL=b\" %command%", "data_dll"), "builtin-only rejected")
+  t.assert(!loader.launch_options_override_dll("WINEDLLOVERRIDES=\"DATA_DLL=d\" %command%", "data_dll"), "disabled rejected")
+  t.assert(loader.launch_options_override_dll("FOO=1 WINEDLLOVERRIDES=data_dll.dll=n %command%", "data_dll"), "unquoted .dll=n matches")
+end
+
+def test_sync_loader_profile_json_creates_and_preserves() -> Void
+  root = make_tmp_dir("profile_json")
+  mods_dir = path.join(root, "mods")
+  _ = fs.mkdir_all(mods_dir)
+
+  order = Array[String].new()
+  order.push("ModAlpha")
+  order.push("ModBeta")
+
+  r1 = loader.sync_loader_profile_json("sa2", mods_dir, order)
+  t.assert(res.is_ok(r1), "creates Profiles.json and Default.json")
+  p_idx = path.join(mods_dir, ".modloader/profiles/Profiles.json")
+  p_def = path.join(mods_dir, ".modloader/profiles/Default.json")
+  t.assert(fs.is_file(p_idx), "Profiles.json exists")
+  t.assert(fs.is_file(p_def), "Default.json exists")
+
+  em = loader.read_profile_enabled_mods(p_def)
+  match em
+  when .ok(list)
+    t.assert_eq(list.len, 2.to_usize, "two EnabledMods written")
+    t.assert_eq_str(list[0], "ModAlpha", "order 0 matches")
+    t.assert_eq_str(list[1], "ModBeta", "order 1 matches")
+  when .err(e)
+    t.fail("expected ok reading EnabledMods: #{e}")
+  end
+
+  # Verify required sections exist and custom values survive subsequent syncs.
+  raw = fs.read_file(p_def) ?? ""
+  parsed = json.parse(raw)
+  match parsed
+  when .ok(obj)
+    t.assert(json.obj_get(obj, "Graphics") != nil, "Graphics section present")
+    t.assert(json.obj_get(obj, "DebugSettings") != nil, "DebugSettings section present")
+    t.assert(json.obj_get(obj, "TestSpawn") != nil, "TestSpawn section present")
+  when .err(e)
+    t.fail("generated Default.json invalid: #{e}")
+  end
+
+  custom = "{\"SettingsVersion\":3,\"Graphics\":{\"HorizontalResolution\":2560},\"DebugSettings\":{},\"TestSpawn\":{},\"EnabledMods\":[\"OldMod\"],\"CustomKeep\":true}\n"
+  t.assert(fs.write_file(p_def, custom), "seed custom profile")
+
+  order2 = Array[String].new()
+  order2.push("NewMod")
+  r2 = loader.sync_loader_profile_json("sa2", mods_dir, order2)
+  t.assert(res.is_ok(r2), "updates existing profile JSON")
+  raw2 = fs.read_file(p_def) ?? ""
+  parsed2 = json.parse(raw2)
+  match parsed2
+  when .ok(obj2)
+    t.assert_eq(json.obj_get_bool(obj2, "CustomKeep") ?? false, true, "preserves unrelated field")
+    gfx2 = json.obj_get(obj2, "Graphics")
+    if gfx2 != nil
+      t.assert_eq(json.obj_get_i64(gfx2, "HorizontalResolution") ?? 0, 2560.to_i64, "preserves resolution")
+    else
+      t.fail("preserves Graphics object")
+    end
+  when .err(e)
+    t.fail("updated Default.json invalid: #{e}")
+  end
+
+  # Reject unsafe traversal Filename inside Profiles.json.
+  bad_idx = "{\"ProfileIndex\":0,\"ProfilesList\":[{\"Name\":\"Evil\",\"Filename\":\"../escape.json\"}]}\n"
+  t.assert(fs.write_file(p_idx, bad_idx), "write unsafe Profiles.json")
+  r3 = loader.sync_loader_profile_json("sa2", mods_dir, order2)
+  t.assert(res.is_err(r3), "rejects traversal Filename in Profiles.json")
+
+  # SADX defaults include Controller and Sound sections required by SADXModLoader.
+  sadx_mods = path.join(root, "sadx_mods")
+  r4 = loader.sync_loader_profile_json("sadx", sadx_mods, order2)
+  t.assert(res.is_ok(r4), "creates SADX Default.json")
+  sadx_raw = fs.read_file(path.join(sadx_mods, ".modloader/profiles/Default.json")) ?? ""
+  sadx_parsed = json.parse(sadx_raw)
+  match sadx_parsed
+  when .ok(sobj)
+    t.assert(json.obj_get(sobj, "Controller") != nil, "SADX Controller section present")
+    t.assert(json.obj_get(sobj, "Sound") != nil, "SADX Sound section present")
+  when .err(e)
+    t.fail("SADX Default.json invalid: #{e}")
+  end
+
+  _ = fs.remove_all(root)
+end
+
+def test_install_upgrade_and_uninstall_loader_archive() -> Void
+  if process.look_path("7z") == nil
+    return
+  end
+  root = make_tmp_dir("install_7z")
+  game_dir = path.join(root, "Sonic Adventure 2")
+  dll_dir = path.join(game_dir, "resource/gd_PC/DLL/Win32")
+  mods_dir = path.join(game_dir, "mods")
+  stage_v1 = path.join(root, "stage_v1")
+  stage_v2 = path.join(root, "stage_v2")
+  arc_v1 = path.join(root, "SA2ModLoader_v1.7z")
+  arc_v2 = path.join(root, "SA2ModLoader_v2.7z")
+
+  _ = fs.mkdir_all(dll_dir)
+  _ = fs.mkdir_all(mods_dir)
+  _ = fs.mkdir_all(stage_v1)
+  _ = fs.mkdir_all(stage_v2)
+
+  target_dll = path.join(dll_dir, "Data_DLL.dll")
+  backup_dll = path.join(dll_dir, "Data_DLL_orig.dll")
+  _ = fs.write_file(target_dll, "STOCK_GAME_DLL_BYTES")
+
+  _ = fs.write_file(path.join(stage_v1, "SA2ModLoader.dll"), "LOADER_V1_BYTES")
+  _ = fs.write_file(path.join(stage_v1, "sa2mlver.txt"), "334\n")
+  _ = fs.write_file(path.join(stage_v2, "SA2ModLoader.dll"), "LOADER_V2_BYTES")
+  _ = fs.write_file(path.join(stage_v2, "sa2mlver.txt"), "335\n")
+
+  a1 = Array[String].new()
+  a1.push("a")
+  a1.push("-y")
+  a1.push(arc_v1)
+  a1.push(path.join(stage_v1, "SA2ModLoader.dll"))
+  a1.push(path.join(stage_v1, "sa2mlver.txt"))
+  _ = process.capture("7z", a1)
+
+  a2 = Array[String].new()
+  a2.push("a")
+  a2.push("-y")
+  a2.push(arc_v2)
+  a2.push(path.join(stage_v2, "SA2ModLoader.dll"))
+  a2.push(path.join(stage_v2, "sa2mlver.txt"))
+  _ = process.capture("7z", a2)
+
+  r1 = loader.install_loader_from_archive("sa2", game_dir, mods_dir, arc_v1)
+  t.assert(res.is_ok(r1), "v1 install succeeds")
+  t.assert_eq_str(fs.read_file(backup_dll) ?? "", "STOCK_GAME_DLL_BYTES", "stock DLL backed up")
+  t.assert_eq_str(fs.read_file(target_dll) ?? "", "LOADER_V1_BYTES", "loader v1 placed in target slot")
+
+  st1 = loader.inspect_loader("sa2", game_dir, mods_dir, Array[String].new())
+  t.assert(st1.installed, "inspect reports installed")
+  t.assert_eq_str(st1.version, "334", "inspect reports v334")
+
+  # Upgrading must preserve original stock backup.
+  r2 = loader.install_loader_from_archive("sa2", game_dir, mods_dir, arc_v2)
+  t.assert(res.is_ok(r2), "v2 upgrade succeeds")
+  t.assert_eq_str(fs.read_file(backup_dll) ?? "", "STOCK_GAME_DLL_BYTES", "stock backup preserved across upgrade")
+  t.assert_eq_str(fs.read_file(target_dll) ?? "", "LOADER_V2_BYTES", "loader v2 placed in target slot")
+
+  st2 = loader.inspect_loader("sa2", game_dir, mods_dir, Array[String].new())
+  t.assert_eq_str(st2.version, "335", "inspect reports v335")
+
+  # Uninstall restores stock DLL cleanly and removes backup + staged loader DLL.
+  ru = loader.uninstall_loader("sa2", game_dir, mods_dir)
+  t.assert(res.is_ok(ru), "uninstall succeeds")
+  t.assert_eq_str(fs.read_file(target_dll) ?? "", "STOCK_GAME_DLL_BYTES", "stock DLL restored")
+  t.assert(!fs.exists(backup_dll), "backup DLL removed after restore")
+  t.assert(!fs.exists(path.join(mods_dir, ".modloader/SA2ModLoader.dll")), "loader DLL removed")
+
+  st3 = loader.inspect_loader("sa2", game_dir, mods_dir, Array[String].new())
+  t.assert(!st3.installed and !st3.partial, "inspect reports clean uninstalled state")
+
+  _ = fs.remove_all(root)
+end
