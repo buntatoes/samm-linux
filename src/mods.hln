@@ -1,0 +1,385 @@
+# SPDX-License-Identifier: MIT
+
+import env
+import fs
+import ini
+import path
+import result
+import str
+
+struct ModInfo
+  folder: String
+  name: String
+  author: String
+  version: String
+  description: String
+  category: String
+  dll_file: String
+  enabled: Bool
+  order: I64
+  has_ini: Bool
+end
+
+struct ModConflict
+  mod_a: String
+  mod_b: String
+  reason: String
+end
+
+struct ModProfile
+  name: String
+  game_id: String
+  active_mods: Array[String]
+end
+
+priv def mod_field(doc: ini.IniDoc, key: String) -> String
+  root_val = ini.get_val(doc, "", key)
+  if root_val != nil
+    return root_val
+  end
+  sec_val = ini.get_val(doc, "Mod", key)
+  if sec_val != nil
+    return sec_val
+  end
+  ""
+end
+
+def parse_mod_ini(folder: String, text: String) -> ModInfo
+  doc = ini.parse_ini(text)
+  name = mod_field(doc, "Name")
+  if name.len == 0
+    name = folder
+  end
+  author = mod_field(doc, "Author")
+  version = mod_field(doc, "Version")
+  description = mod_field(doc, "Description")
+  category = mod_field(doc, "Category")
+  dll_file = mod_field(doc, "DLLFile")
+  ModInfo.new(folder, name, author, version, description, category, dll_file, false, -1, true)
+end
+
+priv def find_order_index(order: Array[String], folder: String) -> I64
+  i: Usize = 0
+  while i < order.len
+    if order[i] == folder
+      return i.to_i64
+    end
+    i += 1
+  end
+  j: Usize = 0
+  while j < order.len
+    if str.equal_fold(order[j], folder)
+      return j.to_i64
+    end
+    j += 1
+  end
+  -1
+end
+
+priv def find_mod_ini_path(mod_dir: String) -> String?
+  listing = fs.list_dir(mod_dir)
+  match listing
+  when .ok(entries)
+    i: Usize = 0
+    while i < entries.len
+      e = entries[i]
+      if str.equal_fold(e.name, "mod.ini")
+        full = path.join(mod_dir, e.name)
+        if e.kind == fs.DirEntryKind.file or fs.is_file(full)
+          return full
+        end
+      end
+      i += 1
+    end
+  when .err(_)
+  end
+  nil
+end
+
+priv def cmp_ascii_fold(a: String, b: String) -> I32
+  n = a.len
+  if b.len < n
+    n = b.len
+  end
+  i: Usize = 0
+  while i < n
+    ca = a[i]
+    cb = b[i]
+    if ca >= 'A' and ca <= 'Z'
+      ca = ca + 32
+    end
+    if cb >= 'A' and cb <= 'Z'
+      cb = cb + 32
+    end
+    if ca < cb
+      return -1
+    elsif ca > cb
+      return 1
+    end
+    i += 1
+  end
+  if a.len < b.len
+    return -1
+  elsif a.len > b.len
+    return 1
+  end
+  str.cmp(a, b)
+end
+
+priv def mod_comes_before(a: ModInfo, b: ModInfo) -> Bool
+  if a.enabled and !b.enabled
+    return true
+  end
+  if !a.enabled and b.enabled
+    return false
+  end
+  if a.enabled and b.enabled
+    if a.order != b.order
+      return a.order < b.order
+    end
+  end
+  cmp_ascii_fold(a.folder, b.folder) < 0
+end
+
+def scan_mods(mods_dir: String, active_order: Array[String]) -> Array[ModInfo]
+  out = Array[ModInfo].new()
+  listing = fs.list_dir(mods_dir)
+  match listing
+  when .ok(entries)
+    i: Usize = 0
+    while i < entries.len
+      e = entries[i]
+      if e.name != "." and e.name != ".."
+        full = path.join(mods_dir, e.name)
+        if e.kind == fs.DirEntryKind.dir or fs.is_dir(full)
+          ini_path = find_mod_ini_path(full)
+          info = ModInfo.new(e.name, e.name, "", "", "", "", "", false, -1, false)
+          if ini_path != nil
+            content = fs.read_file(ini_path)
+            if content != nil
+              info = parse_mod_ini(e.name, content)
+            end
+          end
+          ord = find_order_index(active_order, e.name)
+          if ord >= 0
+            info = ModInfo.new(info.folder, info.name, info.author, info.version, info.description, info.category, info.dll_file, true, ord, info.has_ini)
+          end
+          out.push(info)
+        end
+      end
+      i += 1
+    end
+  when .err(_)
+    return out
+  end
+
+  si: Usize = 1
+  while si < out.len
+    cur = out[si]
+    sj = si
+    while sj > 0 and mod_comes_before(cur, out[sj - 1])
+      out[sj] = out[sj - 1]
+      sj -= 1
+    end
+    out[sj] = cur
+    si += 1
+  end
+  out
+end
+
+def detect_conflicts(list: Array[ModInfo]) -> Array[ModConflict]
+  conflicts = Array[ModConflict].new()
+  i: Usize = 0
+  while i < list.len
+    a = list[i]
+    if a.enabled
+      j = i + 1
+      while j < list.len
+        b = list[j]
+        if b.enabled
+          if a.name.len > 0 and b.name.len > 0 and str.equal_fold(a.name, b.name)
+            conflicts.push(ModConflict.new(a.folder, b.folder, "duplicate display name: #{a.name}"))
+          end
+          if a.dll_file.len > 0 and b.dll_file.len > 0 and str.equal_fold(a.dll_file, b.dll_file)
+            conflicts.push(ModConflict.new(a.folder, b.folder, "duplicate DLL file: #{a.dll_file}"))
+          end
+        end
+        j += 1
+      end
+    end
+    i += 1
+  end
+  conflicts
+end
+
+def set_mod_enabled(order: Array[String], folder: String, enabled: Bool) -> Array[String]
+  out = Array[String].new()
+  found = false
+  i: Usize = 0
+  while i < order.len
+    cur = order[i]
+    if cur == folder or str.equal_fold(cur, folder)
+      if enabled and !found
+        out.push(cur)
+        found = true
+      end
+    else
+      out.push(cur)
+    end
+    i += 1
+  end
+  if enabled and !found
+    out.push(folder)
+  end
+  out
+end
+
+def move_mod(order: Array[String], folder: String, new_index: I64) -> Array[String]
+  idx = find_order_index(order, folder)
+  if idx < 0
+    copy = Array[String].new()
+    ci: Usize = 0
+    while ci < order.len
+      copy.push(order[ci])
+      ci += 1
+    end
+    return copy
+  end
+
+  moving = order[idx.to_usize]
+  rest = Array[String].new()
+  i: Usize = 0
+  while i < order.len
+    if i != idx.to_usize
+      rest.push(order[i])
+    end
+    i += 1
+  end
+
+  target: I64 = new_index
+  if target < 0
+    target = 0
+  end
+  max_idx = rest.len.to_i64
+  if target > max_idx
+    target = max_idx
+  end
+
+  out = Array[String].new()
+  k: Usize = 0
+  while k < rest.len
+    if k.to_i64 == target
+      out.push(moving)
+    end
+    out.push(rest[k])
+    k += 1
+  end
+  if target == max_idx
+    out.push(moving)
+  end
+  out
+end
+
+def config_dir() -> String
+  xdg = env.get("XDG_CONFIG_HOME")
+  if xdg != nil and xdg.len > 0
+    return path.join(xdg, "samm-linux")
+  end
+  home = env.home_dir()
+  if home != nil and home.len > 0
+    return path.join(home, ".config/samm-linux")
+  end
+  ".samm-linux"
+end
+
+priv def is_safe_segment(seg: String) -> Bool
+  if seg.len == 0 or seg == "." or seg == ".."
+    return false
+  end
+  if str.contains(seg, "..")
+    return false
+  end
+  i: Usize = 0
+  while i < seg.len
+    c = seg[i]
+    if c == '/' or c == '\\' or c == 0
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+priv def profile_path(game_id: String, name: String) -> Result[String, String]
+  if !is_safe_segment(game_id)
+    return Result[String, String].err("invalid game_id for profile: #{game_id}")
+  end
+  if !is_safe_segment(name)
+    return Result[String, String].err("invalid profile name: #{name}")
+  end
+  dir = path.join(config_dir(), "profiles")
+  Result[String, String].ok(path.join(dir, "#{game_id}_#{name}.ini"))
+end
+
+def save_profile(profile: ModProfile) -> Result[Bool, String]
+  fpath = profile_path(profile.game_id, profile.name)?
+  pdir = path.dirname(fpath)
+  if !fs.mkdir_all(pdir)
+    return Result[Bool, String].err("failed to create profiles directory: #{pdir}")
+  end
+  doc = ini.IniDoc.new()
+  ini.set_val(doc, "Profile", "name", profile.name)
+  ini.set_val(doc, "Profile", "game_id", profile.game_id)
+  ini.set_val(doc, "Profile", "count", "#{profile.active_mods.len}")
+  i: Usize = 0
+  while i < profile.active_mods.len
+    ini.set_val(doc, "Mods", "#{i}", profile.active_mods[i])
+    i += 1
+  end
+  ini.write_ini_file(fpath, doc)
+end
+
+def load_profile(game_id: String, name: String) -> Result[ModProfile, String]
+  fpath = profile_path(game_id, name)?
+  doc = ini.read_ini_file(fpath)?
+  pname = ini.get_val(doc, "Profile", "name") ?? name
+  pgid = ini.get_val(doc, "Profile", "game_id") ?? game_id
+  active = Array[String].new()
+
+  count_raw = ini.get_val(doc, "Profile", "count")
+  parsed_count = false
+  if count_raw != nil
+    c_opt = str.parse_i64(count_raw)
+    if c_opt != nil and c_opt >= 0
+      parsed_count = true
+      i: I64 = 0
+      while i < c_opt
+        m = ini.get_val(doc, "Mods", "#{i}")
+        if m != nil and m.len > 0
+          active.push(m)
+        end
+        i += 1
+      end
+    end
+  end
+
+  if !parsed_count
+    si: Usize = 0
+    while si < doc.sections.len
+      if str.equal_fold(doc.sections[si].name, "Mods")
+        entries = doc.sections[si].entries
+        ei: Usize = 0
+        while ei < entries.len
+          if entries[ei].val.len > 0
+            active.push(entries[ei].val)
+          end
+          ei += 1
+        end
+        break
+      end
+      si += 1
+    end
+  end
+
+  Result[ModProfile, String].ok(ModProfile.new(pname, pgid, active))
+end

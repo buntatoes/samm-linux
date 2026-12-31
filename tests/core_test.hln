@@ -1,0 +1,257 @@
+# SPDX-License-Identifier: MIT
+
+import env
+import fs
+import "ini" as ini
+import "mods" as mods
+import path
+import result
+import "steam" as steam
+import test
+
+priv def make_temp_root(tag: String) -> String
+  root = path.join(fs.temp_dir(), "samm_linux_core_test_#{tag}")
+  _ = fs.remove_all(root)
+  _ = fs.mkdir_all(root)
+  root
+end
+
+def test_ini_parse_lookup_update_serialize() -> Void
+  bom_bytes: Array[U8] = [0xEF, 0xBB, 0xBF]
+  raw = bom_bytes.as_slice.to_string + "; header comment\r\n# hash comment\r\nRootKey = root value = 1\r\n\r\n[Mods]\r\n0 = AlphaMod\r\n1=BetaMod\r\n[Settings]\r\nWidth = 1280\r\n"
+  doc = ini.parse_ini(raw)
+
+  test.assert_eq_str(ini.get_val(doc, "", "rootkey") ?? "", "root value = 1", "root key with equals preserved")
+  test.assert_eq_str(ini.get_val(doc, "mods", "0") ?? "", "AlphaMod", "case-insensitive section get")
+  test.assert_eq_str(ini.get_val(doc, "SETTINGS", "width") ?? "", "1280", "case-insensitive key get")
+  test.assert(ini.get_val(doc, "Missing", "k") == nil, "missing section returns nil")
+
+  ini.set_val(doc, "settings", "WIDTH", "1920")
+  ini.set_val(doc, "Settings", "Height", "1080")
+  ini.set_val(doc, "Extra", "Flag", "true")
+  test.assert_eq_str(ini.get_val(doc, "Settings", "width") ?? "", "1920", "updated value visible")
+  test.assert_eq_str(ini.get_val(doc, "Settings", "height") ?? "", "1080", "appended value visible")
+  test.assert_eq_str(ini.get_val(doc, "Extra", "flag") ?? "", "true", "new section added")
+
+  serialized = ini.serialize_ini(doc)
+  reparsed = ini.parse_ini(serialized)
+  test.assert_eq_str(ini.get_val(reparsed, "", "RootKey") ?? "", "root value = 1", "roundtrip root key")
+  test.assert_eq_str(ini.get_val(reparsed, "Mods", "1") ?? "", "BetaMod", "roundtrip Mods.1")
+  test.assert_eq_str(ini.get_val(reparsed, "Settings", "Width") ?? "", "1920", "roundtrip updated Width")
+  test.assert_eq_str(ini.get_val(reparsed, "Extra", "Flag") ?? "", "true", "roundtrip Extra.Flag")
+end
+
+def test_ini_file_roundtrip() -> Void
+  tmp = make_temp_root("ini")
+  p = path.join(tmp, "sample.ini")
+
+  doc = ini.IniDoc.new()
+  ini.set_val(doc, "SectionA", "KeyOne", "ValOne")
+  wres = ini.write_ini_file(p, doc)
+  test.assert(result.is_ok(wres), "write_ini_file succeeds")
+
+  rres = ini.read_ini_file(p)
+  test.assert(result.is_ok(rres), "read_ini_file succeeds")
+  match rres
+  when .ok(loaded)
+    test.assert_eq_str(ini.get_val(loaded, "sectiona", "keyone") ?? "", "ValOne", "file roundtrip key")
+  when .err(_)
+    test.fail("expected ok loaded ini")
+  end
+
+  missing = ini.read_ini_file(path.join(tmp, "nonexistent.ini"))
+  test.assert(result.is_err(missing), "read missing ini returns err")
+
+  _ = fs.remove_all(tmp)
+end
+
+def test_steam_vdf_and_candidates() -> Void
+  vdf = "\"libraryfolders\"\n{\n\t// comment line\n\t\"0\"\n\t{\n\t\t\"path\"\t\t\"/mnt/lib\\\\one\"\n\t\t\"label\"\t\t\"primary\"\n\t}\n\t\"1\"\n\t{\n\t\t\"path\"\t\t\"/mnt/quoted \\\"two\\\"\"\n\t}\n\t\"2\"\n\t{\n\t\t\"path\"\t\t\"/mnt/lib\\\\one\"\n\t}\n}\n"
+  libs = steam.parse_library_folders(vdf)
+  test.assert_eq(libs.len, 2, "deduplicated vdf library count")
+  test.assert_eq_str(libs[0], "/mnt/lib\\one", "unescaped backslash path")
+  test.assert_eq_str(libs[1], "/mnt/quoted \"two\"", "unescaped quote path")
+
+  old_xdg = env.get("XDG_DATA_HOME")
+  old_home = env.get("HOME")
+  _ = env.set("XDG_DATA_HOME", "/tmp/test_xdg_data")
+  _ = env.set("HOME", "/tmp/test_home")
+
+  cands = steam.steam_root_candidates()
+  test.assert_eq(cands.len, 4, "expected 4 steam root candidates")
+  test.assert_eq_str(cands[0], "/tmp/test_xdg_data/Steam", "xdg steam root first")
+  test.assert_eq_str(cands[1], "/tmp/test_home/.local/share/Steam", "local share steam root")
+  test.assert_eq_str(cands[2], "/tmp/test_home/.steam/root", "dot steam root")
+  test.assert_eq_str(cands[3], "/tmp/test_home/.var/app/com.valvesoftware.Steam/data/Steam", "flatpak steam root")
+
+  if old_xdg != nil
+    _ = env.set("XDG_DATA_HOME", old_xdg)
+  else
+    _ = env.unset("XDG_DATA_HOME")
+  end
+  if old_home != nil
+    _ = env.set("HOME", old_home)
+  else
+    _ = env.unset("HOME")
+  end
+
+  sadx = steam.GameInstall.new("sadx", "71250", "Sonic Adventure DX", "/g/sadx", "/g/sadx/mods", "/p/71250", "/g/sadx/mods/SADXModLoader.ini")
+  sa2 = steam.GameInstall.new("sa2", "213610", "Sonic Adventure 2", "/g/sa2", "/g/sa2/mods", "/p/213610", "/g/sa2/mods/SA2ModLoader.ini")
+  test.assert_eq_str(steam.launch_option_hint(sadx), "WINEDLLOVERRIDES=\"d3d8=n,b\" %command%", "sadx launch option hint")
+  test.assert(steam.launch_option_hint(sa2).len > 0, "sa2 launch option hint non-empty")
+end
+
+def test_steam_discover_games_fixture() -> Void
+  tmp = make_temp_root("steam_discover")
+  fake_xdg = path.join(tmp, "xdg_data")
+  fake_home = path.join(tmp, "home")
+  steam_root = path.join(fake_xdg, "Steam")
+  extra_lib = path.join(tmp, "extra_lib")
+
+  _ = fs.mkdir_all(path.join(steam_root, "steamapps/common/Sonic Adventure DX/Mods"))
+  _ = fs.write_file(path.join(steam_root, "steamapps/common/Sonic Adventure DX/Mods/SADXModLoader.ini"), "[Mods]\n")
+  _ = fs.write_file(path.join(steam_root, "steamapps/appmanifest_71250.acf"), "\"AppState\"\n{\n\t\"appid\" \"71250\"\n\t\"name\" \"Sonic Adventure DX\"\n\t\"installdir\" \"Sonic Adventure DX\"\n}\n")
+  _ = fs.write_file(path.join(steam_root, "steamapps/libraryfolders.vdf"), "\"libraryfolders\"\n{\n\t\"0\" { \"path\" \"#{extra_lib}\" }\n}\n")
+
+  _ = fs.mkdir_all(path.join(extra_lib, "steamapps/common/Sonic Adventure 2/mods"))
+  _ = fs.write_file(path.join(extra_lib, "steamapps/appmanifest_213610.acf"), "\"AppState\"\n{\n\t\"appid\" \"213610\"\n\t\"name\" \"Sonic Adventure 2\"\n\t\"installdir\" \"Sonic Adventure 2\"\n}\n")
+
+  old_xdg = env.get("XDG_DATA_HOME")
+  old_home = env.get("HOME")
+  _ = env.set("XDG_DATA_HOME", fake_xdg)
+  _ = env.set("HOME", fake_home)
+
+  games = steam.discover_games()
+  test.assert_eq(games.len, 2, "discovered both sadx and sa2")
+  if games.len == 2
+    test.assert_eq_str(games[0].id, "sadx", "first game sadx")
+    test.assert_eq_str(games[0].mods_dir, path.join(steam_root, "steamapps/common/Sonic Adventure DX/Mods"), "resolved uppercase Mods dir")
+    test.assert_eq_str(games[0].loader_ini, path.join(steam_root, "steamapps/common/Sonic Adventure DX/Mods/SADXModLoader.ini"), "resolved SADXModLoader.ini")
+    test.assert_eq_str(games[0].prefix_dir, path.join(steam_root, "steamapps/compatdata/71250/pfx"), "resolved sadx prefix")
+
+    test.assert_eq_str(games[1].id, "sa2", "second game sa2")
+    test.assert_eq_str(games[1].mods_dir, path.join(extra_lib, "steamapps/common/Sonic Adventure 2/mods"), "resolved lowercase mods dir")
+    test.assert_eq_str(games[1].loader_ini, path.join(extra_lib, "steamapps/common/Sonic Adventure 2/mods/SA2ModLoader.ini"), "resolved SA2ModLoader.ini")
+    test.assert_eq_str(games[1].prefix_dir, path.join(extra_lib, "steamapps/compatdata/213610/pfx"), "resolved sa2 prefix")
+  end
+
+  if old_xdg != nil
+    _ = env.set("XDG_DATA_HOME", old_xdg)
+  else
+    _ = env.unset("XDG_DATA_HOME")
+  end
+  if old_home != nil
+    _ = env.set("HOME", old_home)
+  else
+    _ = env.unset("HOME")
+  end
+  _ = fs.remove_all(tmp)
+end
+
+def test_mods_scan_order_conflicts_and_profiles() -> Void
+  tmp = make_temp_root("mods")
+  mods_dir = path.join(tmp, "mods")
+  _ = fs.mkdir_all(path.join(mods_dir, "alpha"))
+  _ = fs.mkdir_all(path.join(mods_dir, "beta"))
+  _ = fs.mkdir_all(path.join(mods_dir, "gamma"))
+  _ = fs.mkdir_all(path.join(mods_dir, "zeta"))
+
+  _ = fs.write_file(path.join(mods_dir, "alpha/mod.ini"), "Name=Shared Pack\nAuthor=A\nVersion=1.0\nDescription=First\nCategory=Visual\nDLLFile=shared.dll\n")
+  _ = fs.write_file(path.join(mods_dir, "beta/Mod.ini"), "Name=shared pack\nAuthor=B\nVersion=2.0\nDLLFile=SHARED.DLL\n")
+  _ = fs.write_file(path.join(mods_dir, "gamma/mod.ini"), "Name=Gamma Only\nDLLFile=shared.dll\n")
+
+  parsed = mods.parse_mod_ini("alpha", "Name=Test Mod\nAuthor=Dev\nVersion=0.1\n")
+  test.assert_eq_str(parsed.name, "Test Mod", "parse_mod_ini name")
+  test.assert_eq_str(parsed.author, "Dev", "parse_mod_ini author")
+  test.assert_eq_str(parsed.version, "0.1", "parse_mod_ini version")
+  test.assert(parsed.has_ini, "parse_mod_ini has_ini true")
+
+  order = ["beta", "alpha"]
+  scanned = mods.scan_mods(mods_dir, order)
+  test.assert_eq(scanned.len, 4, "scanned 4 mod folders")
+  test.assert_eq_str(scanned[0].folder, "beta", "order 0 is beta")
+  test.assert(scanned[0].enabled, "beta enabled")
+  test.assert_eq_i64(scanned[0].order, 0, "beta order 0")
+  test.assert_eq_str(scanned[1].folder, "alpha", "order 1 is alpha")
+  test.assert(scanned[1].enabled, "alpha enabled")
+  test.assert_eq_i64(scanned[1].order, 1, "alpha order 1")
+  test.assert_eq_str(scanned[2].folder, "gamma", "disabled sorted alpha gamma")
+  test.assert(!scanned[2].enabled, "gamma disabled")
+  test.assert(scanned[2].has_ini, "gamma has_ini")
+  test.assert_eq_str(scanned[3].folder, "zeta", "disabled sorted alpha zeta")
+  test.assert(!scanned[3].has_ini, "zeta has_ini false")
+  test.assert_eq_str(scanned[3].name, "zeta", "folder fallback name")
+
+  conflicts = mods.detect_conflicts(scanned)
+  test.assert_eq(conflicts.len, 2, "only enabled duplicate name and dll flagged")
+
+  e1 = mods.set_mod_enabled(order, "gamma", true)
+  test.assert_eq(e1.len, 3, "enabled gamma appended")
+  test.assert_eq_str(e1[2], "gamma", "gamma appended last")
+  e2 = mods.set_mod_enabled(e1, "beta", true)
+  test.assert_eq_str(e2[0], "beta", "re-enabling keeps existing position")
+  e3 = mods.set_mod_enabled(e2, "beta", false)
+  test.assert_eq(e3.len, 2, "disabled beta removed")
+  test.assert_eq_str(e3[0], "alpha", "alpha shifted to 0")
+
+  m1 = mods.move_mod(e1, "gamma", 0)
+  test.assert_eq_str(m1[0], "gamma", "moved gamma to 0")
+  test.assert_eq_str(m1[1], "beta", "beta shifted to 1")
+  m2 = mods.move_mod(m1, "gamma", 99)
+  test.assert_eq_str(m2[2], "gamma", "clamped move to end")
+
+  old_cfg = env.get("XDG_CONFIG_HOME")
+  fake_cfg = path.join(tmp, "cfg")
+  _ = env.set("XDG_CONFIG_HOME", fake_cfg)
+  test.assert_eq_str(mods.config_dir(), path.join(fake_cfg, "samm-linux"), "config_dir honors XDG_CONFIG_HOME")
+
+  prof = mods.ModProfile.new("daily", "sadx", m2)
+  sres = mods.save_profile(prof)
+  test.assert(result.is_ok(sres), "save_profile ok")
+
+  lres = mods.load_profile("sadx", "daily")
+  test.assert(result.is_ok(lres), "load_profile ok")
+  match lres
+  when .ok(loaded)
+    test.assert_eq_str(loaded.name, "daily", "loaded profile name")
+    test.assert_eq_str(loaded.game_id, "sadx", "loaded profile game_id")
+    test.assert_eq(loaded.active_mods.len, 3, "loaded active_mods len")
+    test.assert_eq_str(loaded.active_mods[0], "beta", "loaded mod 0")
+    test.assert_eq_str(loaded.active_mods[2], "gamma", "loaded mod 2")
+  when .err(_)
+    test.fail("expected ok loaded profile")
+  end
+
+  bad = mods.save_profile(mods.ModProfile.new("../escape", "sadx", order))
+  test.assert(result.is_err(bad), "path traversal profile name rejected")
+
+  if old_cfg != nil
+    _ = env.set("XDG_CONFIG_HOME", old_cfg)
+  else
+    _ = env.unset("XDG_CONFIG_HOME")
+  end
+  _ = fs.remove_all(tmp)
+end
+
+def test_steam_launch_uri_allowlist() -> Void
+  u_sadx = steam.steam_launch_uri("sadx")
+  test.assert(result.is_ok(u_sadx), "sadx launch uri ok")
+  match u_sadx
+  when .ok(u)
+    test.assert_eq_str(u, "steam://rungameid/71250", "sadx uri matches 71250")
+  when .err(_)
+    test.fail("expected sadx uri")
+  end
+
+  u_sa2 = steam.steam_launch_uri("sa2")
+  test.assert(result.is_ok(u_sa2), "sa2 launch uri ok")
+  match u_sa2
+  when .ok(u)
+    test.assert_eq_str(u, "steam://rungameid/213610", "sa2 uri matches 213610")
+  when .err(_)
+    test.fail("expected sa2 uri")
+  end
+
+  test.assert(result.is_err(steam.steam_launch_uri("other")), "unknown game rejected")
+  test.assert(result.is_err(steam.steam_launch_uri("71250; id")), "injection string rejected")
+end

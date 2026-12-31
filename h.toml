@@ -1,0 +1,10 @@
+name = "samm-linux"
+version = "0.1.0"
+license = "MIT"
+
+[build]
+entry = "src/main.hln"
+opt = 2
+
+[dependencies]
+hlgui = "../hllibs/hlgui"

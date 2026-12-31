@@ -1,0 +1,584 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 buntatoes
+#
+# Command-line interface for samm-linux.
+# Pure-H CLI supporting game discovery, mod listing, profile load-order edits,
+# safe ZIP archive installation, read-only Steam launch option hints, and GUI launch.
+
+import "std/process" as process
+import "std/str" as str
+import "steam" as steam
+import "mods" as mods
+import "archive" as archive
+import "gui" as gui
+
+priv const app_version: String = "0.1.0"
+priv const default_profile: String = "default"
+
+priv def is_valid_game_id(gid: String) -> Bool
+  gid == "sadx" or gid == "sa2"
+end
+
+priv def is_known_cmd(tok: String) -> Bool
+  tok == "help" or tok == "-h" or tok == "--help" or \
+    tok == "version" or tok == "-v" or tok == "--version" or \
+    tok == "scan" or tok == "list" or tok == "enable" or \
+    tok == "disable" or tok == "order" or tok == "install" or \
+    tok == "launch-hint" or tok == "launch" or tok == "profile" or tok == "gui"
+end
+
+priv def print_usage() -> Void
+  puts("samm-linux #{app_version} - unofficial Linux mod manager for SADX and SA2")
+  puts("")
+  puts("Usage:")
+  puts("  samm-linux [command] [options]")
+  puts("")
+  puts("Commands:")
+  puts("  help, -h, --help                          Show this help message")
+  puts("  version, -v, --version                    Show version information")
+  puts("  scan                                      Discover Steam/Proton SADX & SA2 installs")
+  puts("  list [--game sadx|sa2] [--mods-dir <dir>] List installed mods and conflicts")
+  puts("       [--profile <name>]")
+  puts("  enable <folder> --game sadx|sa2           Enable a mod in the active profile")
+  puts("         [--profile <name>]")
+  puts("  disable <folder> --game sadx|sa2          Disable a mod in the active profile")
+  puts("          [--profile <name>]")
+  puts("  order <folder> <index> --game sadx|sa2    Move an enabled mod to load-order index")
+  puts("        [--profile <name>]")
+  puts("  install <archive.zip> [--mods-dir <dir>]  Safely extract a .zip mod archive")
+  puts("          [--game sadx|sa2]")
+  puts("  launch [--game sadx|sa2]                  Launch the game through Steam on Proton")
+  puts("  launch-hint [--game sadx|sa2]             Print read-only Steam Launch Options hint")
+  puts("  profile save|show <name> --game sadx|sa2  Save or inspect a named load-order profile")
+  puts("  gui                                       Launch the native hlgui desktop interface")
+end
+
+priv def find_game(games: Array[steam.GameInstall], game_id: String) -> steam.GameInstall?
+  i: Usize = 0
+  while i < games.len
+    if games[i].id == game_id
+      return games[i]
+    end
+    i += 1
+  end
+  nil
+end
+
+priv def load_active_order(game_id: String, profile_name: String) -> Array[String]
+  prof_res = mods.load_profile(game_id, profile_name)
+  match prof_res
+  when .ok(p)
+    return p.active_mods
+  when .err(_)
+    return Array[String].new()
+  end
+end
+
+priv def save_active_order(game_id: String, profile_name: String, order: Array[String]) -> I32
+  prof = mods.ModProfile.new(profile_name, game_id, order)
+  save_res = mods.save_profile(prof)
+  match save_res
+  when .ok(_)
+    return 0
+  when .err(e)
+    process.eputs("samm-linux: failed to save profile '#{profile_name}': #{e}")
+    return 1
+  end
+end
+
+priv def resolve_mods_dir(game_id: String, explicit_dir: String) -> String?
+  if explicit_dir.len > 0
+    return explicit_dir
+  end
+  games = steam.discover_games()
+  if game_id.len > 0
+    g = find_game(games, game_id)
+    if g != nil
+      return g.mods_dir
+    end
+    return nil
+  end
+  if games.len > 0
+    return games[0].mods_dir
+  end
+  nil
+end
+
+priv def cmd_scan() -> I32
+  games = steam.discover_games()
+  if games.len == 0
+    puts("No Sonic Adventure DX (71250) or Sonic Adventure 2 (213610) installs found.")
+    return 0
+  end
+  i: Usize = 0
+  while i < games.len
+    g = games[i]
+    puts("[#{g.id}] #{g.name} (AppID #{g.app_id})")
+    puts("  install_dir: #{g.install_dir}")
+    puts("  mods_dir:    #{g.mods_dir}")
+    puts("  prefix_dir:  #{g.prefix_dir}")
+    puts("  loader_ini:  #{g.loader_ini}")
+    i += 1
+  end
+  0
+end
+
+priv def cmd_list(args: Array[String], start: Usize) -> I32
+  game_id = ""
+  mods_dir_arg = ""
+  prof_name = default_profile
+
+  i = start
+  while i < args.len
+    tok = args[i]
+    if tok == "--game"
+      if i + 1 >= args.len
+        process.eputs("samm-linux: missing value for --game")
+        return 1
+      end
+      game_id = str.to_lower(args[i + 1])
+      if !is_valid_game_id(game_id)
+        process.eputs("samm-linux: invalid --game '#{game_id}' (expected sadx or sa2)")
+        return 1
+      end
+      i += 2
+    elsif tok == "--mods-dir"
+      if i + 1 >= args.len
+        process.eputs("samm-linux: missing value for --mods-dir")
+        return 1
+      end
+      mods_dir_arg = args[i + 1]
+      i += 2
+    elsif tok == "--profile"
+      if i + 1 >= args.len
+        process.eputs("samm-linux: missing value for --profile")
+        return 1
+      end
+      prof_name = args[i + 1]
+      i += 2
+    else
+      process.eputs("samm-linux: unknown option '#{tok}' for list")
+      return 1
+    end
+  end
+
+  dir_opt = resolve_mods_dir(game_id, mods_dir_arg)
+  if dir_opt == nil
+    process.eputs("samm-linux: could not locate a mods directory; pass --mods-dir <path>")
+    return 1
+  end
+  target_dir = dir_opt
+
+  active_order = Array[String].new()
+  if game_id.len > 0
+    active_order = load_active_order(game_id, prof_name)
+  end
+
+  list = mods.scan_mods(target_dir, active_order)
+  puts("Mods directory: #{target_dir}")
+  if list.len == 0
+    puts("No mods found.")
+    return 0
+  end
+
+  j: Usize = 0
+  while j < list.len
+    m = list[j]
+    state = "[off]"
+    ord_str = "  -"
+    if m.enabled
+      state = "[on] "
+      ord_str = "##{m.order}"
+    end
+    ver_str = m.version
+    if ver_str.len == 0
+      ver_str = "-"
+    end
+    dll_note = ""
+    if m.dll_file.len > 0
+      dll_note = " [dll: #{m.dll_file}]"
+    end
+    puts("#{state} #{ord_str}  #{m.folder}  (#{m.name} v#{ver_str})#{dll_note}")
+    j += 1
+  end
+
+  conflicts = mods.detect_conflicts(list)
+  if conflicts.len > 0
+    puts("")
+    puts("Conflicts detected (#{conflicts.len}):")
+    k: Usize = 0
+    while k < conflicts.len
+      c = conflicts[k]
+      puts("  ! #{c.mod_a} <-> #{c.mod_b}: #{c.reason}")
+      k += 1
+    end
+  end
+  0
+end
+
+priv def cmd_toggle(args: Array[String], start: Usize, enabled: Bool) -> I32
+  verb = "enable"
+  if !enabled
+    verb = "disable"
+  end
+  if start >= args.len
+    process.eputs("samm-linux: #{verb} requires a mod folder name")
+    return 1
+  end
+  folder = args[start]
+  game_id = ""
+  prof_name = default_profile
+
+  i = start + 1
+  while i < args.len
+    tok = args[i]
+    if tok == "--game"
+      if i + 1 >= args.len
+        process.eputs("samm-linux: missing value for --game")
+        return 1
+      end
+      game_id = str.to_lower(args[i + 1])
+      i += 2
+    elsif tok == "--profile"
+      if i + 1 >= args.len
+        process.eputs("samm-linux: missing value for --profile")
+        return 1
+      end
+      prof_name = args[i + 1]
+      i += 2
+    else
+      process.eputs("samm-linux: unknown option '#{tok}' for #{verb}")
+      return 1
+    end
+  end
+
+  if !is_valid_game_id(game_id)
+    process.eputs("samm-linux: #{verb} requires --game sadx or --game sa2")
+    return 1
+  end
+
+  order = load_active_order(game_id, prof_name)
+  updated = mods.set_mod_enabled(order, folder, enabled)
+  rc = save_active_order(game_id, prof_name, updated)
+  if rc != 0
+    return rc
+  end
+  if enabled
+    puts("Enabled '#{folder}' for #{game_id} (profile '#{prof_name}').")
+  else
+    puts("Disabled '#{folder}' for #{game_id} (profile '#{prof_name}').")
+  end
+  0
+end
+
+priv def cmd_order(args: Array[String], start: Usize) -> I32
+  if start + 1 >= args.len
+    process.eputs("samm-linux: order requires <folder> <index>")
+    return 1
+  end
+  folder = args[start]
+  idx_opt = str.parse_i64(args[start + 1])
+  if idx_opt == nil or idx_opt < 0
+    process.eputs("samm-linux: order index must be a non-negative integer")
+    return 1
+  end
+  new_idx = idx_opt
+  game_id = ""
+  prof_name = default_profile
+
+  i = start + 2
+  while i < args.len
+    tok = args[i]
+    if tok == "--game"
+      if i + 1 >= args.len
+        process.eputs("samm-linux: missing value for --game")
+        return 1
+      end
+      game_id = str.to_lower(args[i + 1])
+      i += 2
+    elsif tok == "--profile"
+      if i + 1 >= args.len
+        process.eputs("samm-linux: missing value for --profile")
+        return 1
+      end
+      prof_name = args[i + 1]
+      i += 2
+    else
+      process.eputs("samm-linux: unknown option '#{tok}' for order")
+      return 1
+    end
+  end
+
+  if !is_valid_game_id(game_id)
+    process.eputs("samm-linux: order requires --game sadx or --game sa2")
+    return 1
+  end
+
+  order = load_active_order(game_id, prof_name)
+  updated = mods.move_mod(order, folder, new_idx)
+  rc = save_active_order(game_id, prof_name, updated)
+  if rc != 0
+    return rc
+  end
+  puts("Moved '#{folder}' to index #{new_idx} for #{game_id} (profile '#{prof_name}').")
+  0
+end
+
+priv def cmd_install(args: Array[String], start: Usize) -> I32
+  if start >= args.len
+    process.eputs("samm-linux: install requires an archive path")
+    return 1
+  end
+  arc_path = args[start]
+  game_id = ""
+  mods_dir_arg = ""
+
+  i = start + 1
+  while i < args.len
+    tok = args[i]
+    if tok == "--mods-dir"
+      if i + 1 >= args.len
+        process.eputs("samm-linux: missing value for --mods-dir")
+        return 1
+      end
+      mods_dir_arg = args[i + 1]
+      i += 2
+    elsif tok == "--game"
+      if i + 1 >= args.len
+        process.eputs("samm-linux: missing value for --game")
+        return 1
+      end
+      game_id = str.to_lower(args[i + 1])
+      if !is_valid_game_id(game_id)
+        process.eputs("samm-linux: invalid --game '#{game_id}' (expected sadx or sa2)")
+        return 1
+      end
+      i += 2
+    else
+      process.eputs("samm-linux: unknown option '#{tok}' for install")
+      return 1
+    end
+  end
+
+  kind = archive.detect_archive_kind(arc_path)
+  if kind != "zip"
+    process.eputs("samm-linux: #{archive.archive_kind_notice(kind)}")
+    return 1
+  end
+
+  dir_opt = resolve_mods_dir(game_id, mods_dir_arg)
+  if dir_opt == nil
+    process.eputs("samm-linux: could not locate a mods directory; pass --mods-dir <path>")
+    return 1
+  end
+
+  inst_res = archive.install_zip_archive(arc_path, dir_opt)
+  match inst_res
+  when .ok(folder)
+    puts("Installed mod folder '#{folder}' into #{dir_opt}.")
+    return 0
+  when .err(e)
+    process.eputs("samm-linux: install failed: #{e}")
+    return 1
+  end
+end
+
+priv def cmd_launch(args: Array[String], start: Usize) -> I32
+  game_id = ""
+  i = start
+  while i < args.len
+    tok = args[i]
+    if tok == "--game"
+      if i + 1 >= args.len
+        process.eputs("samm-linux: missing value for --game")
+        return 1
+      end
+      game_id = str.to_lower(args[i + 1])
+      if !is_valid_game_id(game_id)
+        process.eputs("samm-linux: invalid --game '#{game_id}' (expected sadx or sa2)")
+        return 1
+      end
+      i += 2
+    else
+      process.eputs("samm-linux: unknown option '#{tok}' for launch")
+      return 1
+    end
+  end
+
+  if game_id.len == 0
+    games = steam.discover_games()
+    if games.len == 0
+      process.eputs("samm-linux: no Steam install detected; specify --game sadx or --game sa2")
+      return 1
+    end
+    game_id = games[0].id
+  end
+
+  res = steam.launch_via_steam(game_id)
+  match res
+  when .ok(uri)
+    puts("Handed off #{game_id} to Steam (#{uri}).")
+    return 0
+  when .err(e)
+    process.eputs("samm-linux: #{e}")
+    return 1
+  end
+end
+
+priv def cmd_launch_hint(args: Array[String], start: Usize) -> I32
+  game_id = ""
+  i = start
+  while i < args.len
+    tok = args[i]
+    if tok == "--game"
+      if i + 1 >= args.len
+        process.eputs("samm-linux: missing value for --game")
+        return 1
+      end
+      game_id = str.to_lower(args[i + 1])
+      if !is_valid_game_id(game_id)
+        process.eputs("samm-linux: invalid --game '#{game_id}' (expected sadx or sa2)")
+        return 1
+      end
+      i += 2
+    else
+      process.eputs("samm-linux: unknown option '#{tok}' for launch-hint")
+      return 1
+    end
+  end
+
+  games = steam.discover_games()
+  printed: Usize = 0
+  j: Usize = 0
+  while j < games.len
+    g = games[j]
+    if game_id.len == 0 or g.id == game_id
+      puts("[#{g.id}] #{g.name} (read-only hint, paste into Steam Launch Options):")
+      puts("  #{steam.launch_option_hint(g)}")
+      printed += 1
+    end
+    j += 1
+  end
+  if printed == 0
+    puts("No matching Steam install found. Typical Proton override format:")
+    puts("  WINEDLLOVERRIDES=\"d3d8=n,b\" %command%     (SADX)")
+    puts("  WINEDLLOVERRIDES=\"DATA_DLL=n,b\" %command% (SA2)")
+    puts("Note: samm-linux never modifies Steam configuration files.")
+  end
+  0
+end
+
+priv def cmd_profile(args: Array[String], start: Usize) -> I32
+  if start + 1 >= args.len
+    process.eputs("samm-linux: profile requires 'save|show <name> --game sadx|sa2'")
+    return 1
+  end
+  sub = args[start]
+  prof_name = args[start + 1]
+  if sub != "save" and sub != "show"
+    process.eputs("samm-linux: unknown profile action '#{sub}' (expected save or show)")
+    return 1
+  end
+
+  game_id = ""
+  i = start + 2
+  while i < args.len
+    tok = args[i]
+    if tok == "--game"
+      if i + 1 >= args.len
+        process.eputs("samm-linux: missing value for --game")
+        return 1
+      end
+      game_id = str.to_lower(args[i + 1])
+      i += 2
+    else
+      process.eputs("samm-linux: unknown option '#{tok}' for profile")
+      return 1
+    end
+  end
+
+  if !is_valid_game_id(game_id)
+    process.eputs("samm-linux: profile requires --game sadx or --game sa2")
+    return 1
+  end
+
+  if sub == "show"
+    prof_res = mods.load_profile(game_id, prof_name)
+    match prof_res
+    when .err(e)
+      process.eputs("samm-linux: could not load profile '#{prof_name}' for #{game_id}: #{e}")
+      return 1
+    when .ok(p)
+      puts("Profile '#{p.name}' (#{p.game_id}) - #{p.active_mods.len} active mod(s):")
+      j: Usize = 0
+      while j < p.active_mods.len
+        puts("  ##{j}  #{p.active_mods[j]}")
+        j += 1
+      end
+      return 0
+    end
+  end
+
+  active = load_active_order(game_id, default_profile)
+  rc = save_active_order(game_id, prof_name, active)
+  if rc != 0
+    return rc
+  end
+  puts("Saved profile '#{prof_name}' for #{game_id} (#{active.len} active mod(s)).")
+  0
+end
+
+def run_cli(args: Array[String]) -> I32
+  if args.len == 0
+    print_usage()
+    return 0
+  end
+
+  start: Usize = 0
+  if !is_known_cmd(args[0])
+    if args.len == 1
+      # Distinguish bare argv[0] program name from an unknown subcommand.
+      if str.contains(args[0], "/") or str.contains(args[0], "\\") or args[0] == "samm-linux"
+        print_usage()
+        return 0
+      end
+      process.eputs("samm-linux: unknown command '#{args[0]}'")
+      print_usage()
+      return 1
+    end
+    start = 1
+  end
+
+  cmd = args[start]
+  if cmd == "help" or cmd == "-h" or cmd == "--help"
+    print_usage()
+    return 0
+  elsif cmd == "version" or cmd == "-v" or cmd == "--version"
+    puts("samm-linux #{app_version}")
+    return 0
+  elsif cmd == "scan"
+    return cmd_scan()
+  elsif cmd == "list"
+    return cmd_list(args, start + 1)
+  elsif cmd == "enable"
+    return cmd_toggle(args, start + 1, true)
+  elsif cmd == "disable"
+    return cmd_toggle(args, start + 1, false)
+  elsif cmd == "order"
+    return cmd_order(args, start + 1)
+  elsif cmd == "install"
+    return cmd_install(args, start + 1)
+  elsif cmd == "launch"
+    return cmd_launch(args, start + 1)
+  elsif cmd == "launch-hint"
+    return cmd_launch_hint(args, start + 1)
+  elsif cmd == "profile"
+    return cmd_profile(args, start + 1)
+  elsif cmd == "gui"
+    return gui.run_gui()
+  end
+
+  process.eputs("samm-linux: unknown command '#{cmd}'")
+  print_usage()
+  1
+end

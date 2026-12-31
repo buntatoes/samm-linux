@@ -1,0 +1,395 @@
+# SPDX-License-Identifier: MIT
+
+import env
+import fs
+import path
+import process
+import result
+import str
+
+struct GameInstall
+  id: String
+  app_id: String
+  name: String
+  install_dir: String
+  mods_dir: String
+  prefix_dir: String
+  loader_ini: String
+end
+
+priv def has_str(list: Array[String], needle: String) -> Bool
+  i: Usize = 0
+  while i < list.len
+    if list[i] == needle
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+priv def push_unique(list: Array[String], val: String) -> Void
+  if val.len > 0 and !has_str(list, val)
+    list.push(val)
+  end
+end
+
+priv def skip_ws_and_comments(text: String, pos: Usize) -> Usize
+  i = pos
+  while i < text.len
+    c = text[i]
+    if str.is_space(c)
+      i += 1
+    elsif c == '/' and i + 1 < text.len and text[i + 1] == '/'
+      i += 2
+      while i < text.len and text[i] != '\n'
+        i += 1
+      end
+    else
+      break
+    end
+  end
+  i
+end
+
+priv struct VdfToken
+  is_quoted: Bool
+  text: String
+  next_pos: Usize
+end
+
+priv def next_vdf_token(text: String, pos: Usize) -> VdfToken?
+  i = skip_ws_and_comments(text, pos)
+  if i >= text.len
+    return nil
+  end
+  c = text[i]
+  if c == '{' or c == '}'
+    return VdfToken.new(false, text.slice(i, i + 1).to_string, i + 1)
+  end
+  if c == '"'
+    i += 1
+    out = Array[U8].new()
+    while i < text.len
+      ch = text[i]
+      if ch == '\\' and i + 1 < text.len
+        esc = text[i + 1]
+        if esc == '\\'
+          out.push('\\')
+        elsif esc == '"'
+          out.push('"')
+        elsif esc == 'n'
+          out.push('\n')
+        elsif esc == 't'
+          out.push('\t')
+        elsif esc == 'r'
+          out.push('\r')
+        else
+          out.push(esc)
+        end
+        i += 2
+      elsif ch == '"'
+        return VdfToken.new(true, out.as_slice.to_string, i + 1)
+      else
+        out.push(ch)
+        i += 1
+      end
+    end
+    return nil
+  end
+  start = i
+  while i < text.len and !str.is_space(text[i]) and text[i] != '{' and text[i] != '}' and text[i] != '"'
+    i += 1
+  end
+  VdfToken.new(false, text.slice(start, i).to_string, i)
+end
+
+def parse_library_folders(vdf_text: String) -> Array[String]
+  out = Array[String].new()
+  pos: Usize = 0
+  depth: I64 = 0
+  pending_key: String? = nil
+
+  while true
+    tok = next_vdf_token(vdf_text, pos)
+    if tok == nil
+      break
+    end
+    pos = tok.next_pos
+    if !tok.is_quoted and tok.text == "{"
+      depth += 1
+      pending_key = nil
+    elsif !tok.is_quoted and tok.text == "}"
+      if depth > 0
+        depth -= 1
+      end
+      pending_key = nil
+    elsif tok.is_quoted
+      if pending_key == nil
+        pending_key = tok.text
+      else
+        if depth >= 1 and str.equal_fold(pending_key, "path")
+          push_unique(out, tok.text)
+        end
+        pending_key = nil
+      end
+    else
+      pending_key = nil
+    end
+  end
+  out
+end
+
+priv def parse_acf_value(acf_text: String, target_key: String) -> String?
+  pos: Usize = 0
+  depth: I64 = 0
+  pending_key: String? = nil
+
+  while true
+    tok = next_vdf_token(acf_text, pos)
+    if tok == nil
+      break
+    end
+    pos = tok.next_pos
+    if !tok.is_quoted and tok.text == "{"
+      depth += 1
+      pending_key = nil
+    elsif !tok.is_quoted and tok.text == "}"
+      if depth > 0
+        depth -= 1
+      end
+      pending_key = nil
+    elsif tok.is_quoted
+      if pending_key == nil
+        pending_key = tok.text
+      else
+        if depth == 1 and str.equal_fold(pending_key, target_key)
+          return tok.text
+        end
+        pending_key = nil
+      end
+    else
+      pending_key = nil
+    end
+  end
+  nil
+end
+
+def steam_root_candidates() -> Array[String]
+  out = Array[String].new()
+  xdg = env.get("XDG_DATA_HOME")
+  if xdg != nil and xdg.len > 0
+    push_unique(out, path.join(xdg, "Steam"))
+  end
+  home = env.home_dir()
+  if home != nil and home.len > 0
+    push_unique(out, path.join(home, ".local/share/Steam"))
+    push_unique(out, path.join(home, ".steam/root"))
+    push_unique(out, path.join(home, ".var/app/com.valvesoftware.Steam/data/Steam"))
+  end
+  out
+end
+
+priv def find_child_ci(dir_path: String, target_name: String, want_dir: Bool) -> String?
+  listing = fs.list_dir(dir_path)
+  match listing
+  when .ok(entries)
+    i: Usize = 0
+    while i < entries.len
+      e = entries[i]
+      if str.equal_fold(e.name, target_name)
+        full = path.join(dir_path, e.name)
+        if want_dir
+          if e.kind == fs.DirEntryKind.dir or fs.is_dir(full)
+            return full
+          end
+        else
+          if e.kind == fs.DirEntryKind.file or fs.is_file(full)
+            return full
+          end
+        end
+      end
+      i += 1
+    end
+  when .err(_)
+  end
+  nil
+end
+
+priv def resolve_mods_dir(install_dir: String) -> String
+  found = find_child_ci(install_dir, "mods", true)
+  if found != nil
+    return found
+  end
+  lower = path.join(install_dir, "mods")
+  if fs.is_dir(lower)
+    return lower
+  end
+  upper = path.join(install_dir, "Mods")
+  if fs.is_dir(upper)
+    return upper
+  end
+  lower
+end
+
+priv def resolve_loader_ini(mods_dir: String, game_id: String) -> String
+  filename = "SADXModLoader.ini"
+  if game_id == "sa2"
+    filename = "SA2ModLoader.ini"
+  end
+  found = find_child_ci(mods_dir, filename, false)
+  if found != nil
+    return found
+  end
+  path.join(mods_dir, filename)
+end
+
+priv def canonical_key(dir_path: String) -> String
+  rp = fs.realpath(dir_path)
+  match rp
+  when .ok(real)
+    real
+  when .err(_)
+    dir_path
+  end
+end
+
+priv def probe_game_in_library(lib_dir: String, id: String, app_id: String, fallback_name: String) -> GameInstall?
+  manifest_path = path.join(lib_dir, "steamapps/appmanifest_#{app_id}.acf")
+  content = fs.read_file(manifest_path)
+  if content == nil
+    return nil
+  end
+  installdir = parse_acf_value(content, "installdir")
+  if installdir == nil or installdir.len == 0
+    return nil
+  end
+  name = parse_acf_value(content, "name") ?? fallback_name
+  if name.len == 0
+    name = fallback_name
+  end
+  full_install = path.join(lib_dir, "steamapps/common/#{installdir}")
+  if !fs.is_dir(full_install)
+    return nil
+  end
+  mods_dir = resolve_mods_dir(full_install)
+  prefix_dir = path.join(lib_dir, "steamapps/compatdata/#{app_id}/pfx")
+  loader_ini = resolve_loader_ini(mods_dir, id)
+  GameInstall.new(id, app_id, name, full_install, mods_dir, prefix_dir, loader_ini)
+end
+
+def discover_games() -> Array[GameInstall]
+  libraries = Array[String].new()
+  seen_lib_keys = Array[String].new()
+
+  roots = steam_root_candidates()
+  ri: Usize = 0
+  while ri < roots.len
+    root = roots[ri]
+    if fs.is_dir(root)
+      rk = canonical_key(root)
+      if !has_str(seen_lib_keys, rk)
+        seen_lib_keys.push(rk)
+        libraries.push(root)
+      end
+      vdf_primary = fs.read_file(path.join(root, "steamapps/libraryfolders.vdf"))
+      if vdf_primary != nil
+        extra = parse_library_folders(vdf_primary)
+        ei: Usize = 0
+        while ei < extra.len
+          ek = canonical_key(extra[ei])
+          if fs.is_dir(extra[ei]) and !has_str(seen_lib_keys, ek)
+            seen_lib_keys.push(ek)
+            libraries.push(extra[ei])
+          end
+          ei += 1
+        end
+      end
+      vdf_config = fs.read_file(path.join(root, "config/libraryfolders.vdf"))
+      if vdf_config != nil
+        extra2 = parse_library_folders(vdf_config)
+        e2: Usize = 0
+        while e2 < extra2.len
+          ek2 = canonical_key(extra2[e2])
+          if fs.is_dir(extra2[e2]) and !has_str(seen_lib_keys, ek2)
+            seen_lib_keys.push(ek2)
+            libraries.push(extra2[e2])
+          end
+          e2 += 1
+        end
+      end
+    end
+    ri += 1
+  end
+
+  games = Array[GameInstall].new()
+  seen_games = Array[String].new()
+  li: Usize = 0
+  while li < libraries.len
+    lib_dir = libraries[li]
+    sadx = probe_game_in_library(lib_dir, "sadx", "71250", "Sonic Adventure DX")
+    if sadx != nil
+      sk = "sadx:#{canonical_key(sadx.install_dir)}"
+      if !has_str(seen_games, sk)
+        seen_games.push(sk)
+        games.push(sadx)
+      end
+    end
+    sa2 = probe_game_in_library(lib_dir, "sa2", "213610", "Sonic Adventure 2")
+    if sa2 != nil
+      sk2 = "sa2:#{canonical_key(sa2.install_dir)}"
+      if !has_str(seen_games, sk2)
+        seen_games.push(sk2)
+        games.push(sa2)
+      end
+    end
+    li += 1
+  end
+  games
+end
+
+def launch_option_hint(game: GameInstall) -> String
+  if game.id == "sadx"
+    return "WINEDLLOVERRIDES=\"d3d8=n,b\" %command%"
+  end
+  if game.id == "sa2"
+    return "WINEDLLOVERRIDES=\"DATA_DLL=n,b\" %command% (for SA2ModLoader placed in resource/gd_PC/DLL/; add manually in Steam Launch Options)"
+  end
+  "Check your mod loader DLL name and set WINEDLLOVERRIDES=\"<dll>=n,b\" %command% manually in Steam Launch Options"
+end
+
+def steam_launch_uri(game_id: String) -> Result[String, String]
+  if game_id == "sadx"
+    return Result[String, String].ok("steam://rungameid/71250")
+  end
+  if game_id == "sa2"
+    return Result[String, String].ok("steam://rungameid/213610")
+  end
+  Result[String, String].err("unsupported game id '#{game_id}' (expected sadx or sa2)")
+end
+
+def launch_via_steam(game_id: String) -> Result[String, String]
+  uri_res = steam_launch_uri(game_id)
+  uri = ""
+  match uri_res
+  when .err(e)
+    return Result[String, String].err(e)
+  when .ok(u)
+    uri = u
+  end
+  if process.look_path("xdg-open") == nil
+    return Result[String, String].err("xdg-open not found; open #{uri} via Steam manually")
+  end
+  args = Array[String].new()
+  args.push(uri)
+  run_res = process.run_argv("xdg-open", args)
+  match run_res
+  when .err(e)
+    return Result[String, String].err("failed launching Steam URI: #{e}")
+  when .ok(code)
+    if code != 0
+      return Result[String, String].err("xdg-open exited with status #{code} for #{uri}")
+    end
+  end
+  Result[String, String].ok(uri)
+end

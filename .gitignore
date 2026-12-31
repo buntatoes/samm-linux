@@ -1,0 +1,8 @@
+build/
+samm-linux
+*.o
+*.a
+*.out
+*.tmp
+.DS_Store
+tests/*.tmp

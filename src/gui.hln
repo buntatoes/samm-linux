@@ -1,0 +1,389 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 buntatoes
+#
+# Native hlgui desktop interface for samm-linux.
+# Original neutral dark UI using hlgui primitives (zero third-party logos or assets).
+
+import "std/env" as env
+import "std/process" as process
+import "hlgui/app" as app
+import "hlgui/ui" as ui
+import "steam" as steam
+import "mods" as mods
+
+priv const gui_default_width: I32 = 1040
+priv const gui_default_height: I32 = 660
+priv const gui_default_profile: String = "default"
+priv const gui_max_conflicts_shown: Usize = 4
+
+priv def truncate_text(s: String, max_len: Usize) -> String
+  if s.len <= max_len
+    return s
+  end
+  if max_len <= 3
+    return s.slice(0, max_len).to_string
+  end
+  s.slice(0, max_len - 3).to_string + "..."
+end
+
+priv def has_display_env() -> Bool
+  wl = env.get("WAYLAND_DISPLAY")
+  if wl != nil and wl.len > 0
+    return true
+  end
+  x11 = env.get("DISPLAY")
+  if x11 != nil and x11.len > 0
+    return true
+  end
+  false
+end
+
+priv def print_headless_fallback() -> Void
+  process.eputs("samm-linux: no graphical display available (DISPLAY/WAYLAND_DISPLAY not set or open failed).")
+  process.eputs("Use CLI subcommands instead: samm-linux scan, samm-linux list, samm-linux enable, samm-linux install, samm-linux launch-hint")
+end
+
+class GuiState
+  games: Array[steam.GameInstall]
+  active_game_idx: I32
+  active_order: Array[String]
+  mod_list: Array[mods.ModInfo]
+  conflicts: Array[mods.ModConflict]
+  selected_idx: I32
+  current_mods_dir: String
+  launch_hint: String
+  status_line: String
+
+  def initialize()
+    @games = steam.discover_games()
+    @active_game_idx = 0
+    @active_order = Array[String].new()
+    @mod_list = Array[mods.ModInfo].new()
+    @conflicts = Array[mods.ModConflict].new()
+    @selected_idx = 0
+    @current_mods_dir = ""
+    @launch_hint = ""
+    @status_line = "Ready"
+    self.reload_game()
+  end
+
+  def active_game_id() -> String
+    if @active_game_idx == 1
+      return "sa2"
+    end
+    "sadx"
+  end
+
+  def find_active_game() -> steam.GameInstall?
+    gid = self.active_game_id()
+    i: Usize = 0
+    while i < @games.len
+      if @games[i].id == gid
+        return @games[i]
+      end
+      i += 1
+    end
+    nil
+  end
+
+  def reload_game() -> Void
+    gid = self.active_game_id()
+    prof_res = mods.load_profile(gid, gui_default_profile)
+    match prof_res
+    when .ok(p)
+      @active_order = p.active_mods
+    when .err(_)
+      @active_order = Array[String].new()
+    end
+
+    g = self.find_active_game()
+    if g != nil
+      @current_mods_dir = g.mods_dir
+      @launch_hint = steam.launch_option_hint(g)
+      @mod_list = mods.scan_mods(g.mods_dir, @active_order)
+      @conflicts = mods.detect_conflicts(@mod_list)
+      @status_line = "Loaded #{@mod_list.len} mod(s) for #{g.name} (#{@conflicts.len} conflict(s))."
+    else
+      @current_mods_dir = ""
+      if gid == "sa2"
+        @launch_hint = "WINEDLLOVERRIDES=\"DATA_DLL=n,b\" %command%"
+      else
+        @launch_hint = "WINEDLLOVERRIDES=\"d3d8=n,b\" %command%"
+      end
+      @mod_list = Array[mods.ModInfo].new()
+      @conflicts = Array[mods.ModConflict].new()
+      @status_line = "No Steam/Proton install discovered for #{gid}."
+    end
+
+    if @mod_list.len == 0
+      @selected_idx = 0
+    elsif @selected_idx < 0
+      @selected_idx = 0
+    elsif @selected_idx.to_usize >= @mod_list.len
+      @selected_idx = @mod_list.len.to_i32 - 1
+    end
+  end
+
+  def persist_and_rescan(msg: String) -> Void
+    gid = self.active_game_id()
+    prof = mods.ModProfile.new(gui_default_profile, gid, @active_order)
+    res = mods.save_profile(prof)
+    match res
+    when .err(e)
+      @status_line = "Save failed: #{e}"
+      return
+    when .ok(_)
+      if @current_mods_dir.len > 0
+        @mod_list = mods.scan_mods(@current_mods_dir, @active_order)
+        @conflicts = mods.detect_conflicts(@mod_list)
+      end
+      @status_line = msg
+    end
+  end
+
+  def toggle_mod(idx: I32, next_enabled: Bool) -> Void
+    if idx < 0 or idx.to_usize >= @mod_list.len
+      return
+    end
+    m = @mod_list[idx.to_usize]
+    @active_order = mods.set_mod_enabled(@active_order, m.folder, next_enabled)
+    state_lbl = "Enabled"
+    if !next_enabled
+      state_lbl = "Disabled"
+    end
+    self.persist_and_rescan("#{state_lbl} '#{m.folder}'.")
+  end
+
+  def move_selected(delta: I32) -> Void
+    if @selected_idx < 0 or @selected_idx.to_usize >= @mod_list.len
+      return
+    end
+    m = @mod_list[@selected_idx.to_usize]
+    if !m.enabled
+      @status_line = "Enable '#{m.folder}' before reordering."
+      return
+    end
+    cur_pos: I64 = -1
+    i: Usize = 0
+    while i < @active_order.len
+      if @active_order[i] == m.folder
+        cur_pos = i.to_i64
+        break
+      end
+      i += 1
+    end
+    if cur_pos < 0
+      return
+    end
+    target = cur_pos + delta.to_i64
+    if target < 0
+      target = 0
+    end
+    max_pos = @active_order.len.to_i64 - 1
+    if max_pos < 0
+      max_pos = 0
+    end
+    if target > max_pos
+      target = max_pos
+    end
+    @active_order = mods.move_mod(@active_order, m.folder, target)
+    self.persist_and_rescan("Moved '#{m.folder}' to position ##{target}.")
+  end
+end
+
+def run_gui() -> I32
+  if !has_display_env()
+    print_headless_fallback()
+    return 1
+  end
+
+  st = GuiState.new()
+  cfg = app.app_config_default("samm-linux").with_size(gui_default_width, gui_default_height).with_theme_name("slate")
+
+  tab_labels = Array[String].new()
+  tab_labels.push("SADX (71250)")
+  tab_labels.push("SA2 (213610)")
+
+  on_frame = fn(u: Ptr[ui.Ui], frame: Ptr[app.AppFrame]) -> Void do
+    pending_tab = st.active_game_idx
+    pending_toggle_idx: I32 = -1
+    pending_toggle_val = false
+    pending_select_idx: I32 = -1
+    pending_move_delta: I32 = 0
+    pending_refresh = false
+    pending_launch = false
+
+    conflict_lbl = "0 conflicts"
+    conflict_tint = u.theme.success
+    if st.conflicts.len > 0
+      conflict_lbl = "#{st.conflicts.len} conflict(s)"
+      conflict_tint = u.theme.danger
+    end
+
+    u.header_bar("samm-linux", "Unofficial Linux mod manager for SADX & SA2") do |bar|
+      bar.push_right(260)
+      bar.badge(conflict_lbl, conflict_tint)
+      bar.badge(frame.backend_name, u.theme.accent)
+    end
+
+    pending_tab = u.tabs(tab_labels, st.active_game_idx)
+
+    avail_w = u.available_width()
+    col_gap: I32 = 12
+    left_w = (avail_w * 60) / 100
+    right_w = avail_w - col_gap - left_w
+    body_h = u.canvas.height - 156
+    if body_h < 380
+      body_h = 380
+    end
+
+    u.columns(body_h, col_gap) do |row|
+      row.panel_w("Installed Mods", left_w, body_h) do |lp|
+        if st.current_mods_dir.len > 0
+          lp.muted_label("Folder: #{truncate_text(st.current_mods_dir, 64)}")
+        else
+          lp.muted_label("No install detected. Use CLI: samm-linux list --mods-dir <path>")
+        end
+
+        scroll_h = body_h - 80
+        if scroll_h < 240
+          scroll_h = 240
+        end
+        lp.scroll_area("samm_mods_list", 0, scroll_h) do |sp|
+          if st.mod_list.len == 0
+            sp.muted_label("No mod folders found for this game.")
+          else
+            mi: Usize = 0
+            while mi < st.mod_list.len
+              m = st.mod_list[mi]
+              ord_tag = "--"
+              if m.enabled
+                ord_tag = "##{m.order}"
+              end
+              row_label = "#{ord_tag}  #{truncate_text(m.name, 30)}"
+              sp.hstack(32, 6) do |mr|
+                next_on = mr.checkbox(row_label, m.enabled)
+                if next_on != m.enabled
+                  pending_toggle_idx = mi.to_i32
+                  pending_toggle_val = next_on
+                end
+                sel_lbl = "View"
+                if mi.to_i32 == st.selected_idx
+                  sel_lbl = "Selected"
+                end
+                if mr.compact_button(sel_lbl)
+                  pending_select_idx = mi.to_i32
+                end
+              end
+              mi += 1
+            end
+          end
+        end
+      end
+
+      row.panel_w("Details & Load Order", right_w, body_h) do |rp|
+        if st.mod_list.len > 0 and st.selected_idx >= 0 and st.selected_idx.to_usize < st.mod_list.len
+          sel = st.mod_list[st.selected_idx.to_usize]
+          rp.subheading(truncate_text(sel.name, 28))
+          rp.kv_row("Folder", truncate_text(sel.folder, 24), u.theme.text)
+          rp.kv_row("Author", truncate_text(sel.author, 24), u.theme.text_muted)
+          rp.kv_row("Version", truncate_text(sel.version, 20), u.theme.text_muted)
+          rp.kv_row("Category", truncate_text(sel.category, 20), u.theme.text_muted)
+          if sel.dll_file.len > 0
+            rp.kv_row("DLL", truncate_text(sel.dll_file, 22), u.theme.warning)
+          end
+          if sel.description.len > 0
+            rp.muted_label(truncate_text(sel.description, 44))
+          end
+        else
+          rp.muted_label("Select a mod to inspect metadata.")
+        end
+
+        rp.space(4)
+        rp.hstack(34, 8) do |ar|
+          if ar.button("Move Up")
+            pending_move_delta = -1
+          end
+          if ar.button("Move Down")
+            pending_move_delta = 1
+          end
+          if ar.accent_button("Refresh")
+            pending_refresh = true
+          end
+        end
+
+        rp.separator()
+        rp.subheading("Conflicts")
+        if st.conflicts.len == 0
+          rp.muted_label("No conflicts detected.")
+        else
+          shown: Usize = 0
+          ci: Usize = 0
+          while ci < st.conflicts.len and shown < gui_max_conflicts_shown
+            c = st.conflicts[ci]
+            rp.muted_label(truncate_text("#{c.mod_a} <-> #{c.mod_b}: #{c.reason}", 44))
+            shown += 1
+            ci += 1
+          end
+          if st.conflicts.len > gui_max_conflicts_shown
+            rp.muted_label("... and #{st.conflicts.len - gui_max_conflicts_shown} more")
+          end
+        end
+
+        rp.separator()
+        rp.subheading("Steam Launch Options")
+        rp.muted_label("Read-only hint (copy into Steam):")
+        rp.label(truncate_text(st.launch_hint, 42))
+        rp.space(4)
+        if rp.accent_button("Launch via Steam")
+          pending_launch = true
+        end
+      end
+    end
+
+    u.muted_label(truncate_text(st.status_line, 110))
+
+    changed = false
+    if pending_tab != st.active_game_idx
+      st.active_game_idx = pending_tab
+      st.reload_game()
+      changed = true
+    end
+    if pending_select_idx >= 0
+      st.selected_idx = pending_select_idx
+      changed = true
+    end
+    if pending_toggle_idx >= 0
+      st.toggle_mod(pending_toggle_idx, pending_toggle_val)
+      changed = true
+    end
+    if pending_move_delta != 0
+      st.move_selected(pending_move_delta)
+      changed = true
+    end
+    if pending_refresh
+      st.games = steam.discover_games()
+      st.reload_game()
+      changed = true
+    end
+    if pending_launch
+      lres = steam.launch_via_steam(st.active_game_id())
+      match lres
+      when .ok(uri)
+        st.status_line = "Handed off to Steam (#{uri})."
+      when .err(e)
+        st.status_line = "Launch failed: #{e}"
+      end
+      changed = true
+    end
+    if changed
+      frame.request_redraw()
+    end
+  end
+
+  rc = app.app_run(cfg, on_frame)
+  if rc != 0
+    print_headless_fallback()
+  end
+  rc
+end

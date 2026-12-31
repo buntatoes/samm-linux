@@ -1,0 +1,93 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 buntatoes
+#
+# Unit tests for safe archive path checks, format detection, and CLI dispatch.
+
+import "std/test" as t
+import "std/result" as res
+import "archive" as archive
+import "cli" as cli
+
+def test_is_safe_rel_path_rejects_zipslip_and_bad_shapes() -> Void
+  t.assert(!archive.is_safe_rel_path(""), "empty path rejected")
+  t.assert(!archive.is_safe_rel_path("."), "dot rejected")
+  t.assert(!archive.is_safe_rel_path("./"), "dot slash rejected")
+  t.assert(!archive.is_safe_rel_path(".."), "dot-dot rejected")
+  t.assert(!archive.is_safe_rel_path("../evil"), "leading traversal rejected")
+  t.assert(!archive.is_safe_rel_path("MyMod/../evil"), "middle traversal rejected")
+  t.assert(!archive.is_safe_rel_path("MyMod/.."), "trailing traversal rejected")
+  t.assert(!archive.is_safe_rel_path("/etc/passwd"), "leading slash rejected")
+  t.assert(!archive.is_safe_rel_path("/"), "root slash rejected")
+  t.assert(!archive.is_safe_rel_path("MyMod\\evil.dll"), "backslash rejected")
+  t.assert(!archive.is_safe_rel_path("..\\evil"), "backslash traversal rejected")
+  t.assert(!archive.is_safe_rel_path("\\leading"), "leading backslash rejected")
+  t.assert(!archive.is_safe_rel_path("C:evil"), "drive-relative path rejected")
+  t.assert(!archive.is_safe_rel_path("C:/Windows/win.ini"), "drive absolute path rejected")
+  t.assert(!archive.is_safe_rel_path("c:\\Windows\\win.ini"), "lowercase drive path rejected")
+  t.assert(!archive.is_safe_rel_path("MyMod//mod.ini"), "interior double slash rejected")
+
+  nul_bytes = Array[U8].new()
+  nul_bytes.push('a')
+  nul_bytes.push(0)
+  nul_bytes.push('b')
+  t.assert(!archive.is_safe_rel_path(nul_bytes.as_slice.to_string), "NUL byte rejected")
+end
+
+def test_is_safe_rel_path_accepts_valid_mod_entries() -> Void
+  t.assert(archive.is_safe_rel_path("MyMod/"), "directory entry accepted")
+  t.assert(archive.is_safe_rel_path("MyMod/mod.ini"), "nested mod.ini accepted")
+  t.assert(archive.is_safe_rel_path("MyMod/gdondata/file.bin"), "deep nested entry accepted")
+  t.assert(archive.is_safe_rel_path("MyMod/v1..2/readme.txt"), "double dots inside segment accepted")
+  t.assert(archive.is_safe_rel_path("mod.ini"), "flat root file accepted")
+  t.assert(archive.is_safe_rel_path("./MyMod/mod.ini"), "dot-prefixed relative entry accepted")
+end
+
+def test_detect_archive_kind_and_install_guards() -> Void
+  t.assert_eq_str(archive.detect_archive_kind("mod.zip"), "zip", "lowercase .zip")
+  t.assert_eq_str(archive.detect_archive_kind("MOD.ZIP"), "zip", "uppercase .ZIP")
+  t.assert_eq_str(archive.detect_archive_kind("pack.7z"), "7z", "lowercase .7z")
+  t.assert_eq_str(archive.detect_archive_kind("PACK.7Z"), "7z", "uppercase .7Z")
+  t.assert_eq_str(archive.detect_archive_kind("mod.rar"), "rar", "lowercase .rar")
+  t.assert_eq_str(archive.detect_archive_kind("MOD.RAR"), "rar", "uppercase .RAR")
+  t.assert_eq_str(archive.detect_archive_kind("mod.tar.gz"), "unknown", ".tar.gz unknown")
+  t.assert_eq_str(archive.detect_archive_kind("mod"), "unknown", "no ext unknown")
+  t.assert_eq_str(archive.detect_archive_kind(""), "unknown", "empty unknown")
+
+  r1 = archive.install_zip_archive("", "/tmp/samm_unused_mods")
+  t.assert(res.is_err(r1), "empty zip path fails")
+  r2 = archive.install_zip_archive("mod.zip", "")
+  t.assert(res.is_err(r2), "empty mods dir fails")
+  r3 = archive.install_zip_archive("mod.7z", "/tmp/samm_unused_mods")
+  t.assert(res.is_err(r3), "7z archive refused cleanly")
+  r4 = archive.install_zip_archive("mod.rar", "/tmp/samm_unused_mods")
+  t.assert(res.is_err(r4), "rar archive refused cleanly")
+end
+
+def make_args1(a0: String) -> Array[String]
+  out = Array[String].new()
+  out.push(a0)
+  out
+end
+
+def make_args2(a0: String, a1: String) -> Array[String]
+  out = Array[String].new()
+  out.push(a0)
+  out.push(a1)
+  out
+end
+
+def test_cli_help_version_and_errors() -> Void
+  t.assert_eq_i64(cli.run_cli(make_args2("samm-linux", "help")).to_i64, 0, "argv help exits 0")
+  t.assert_eq_i64(cli.run_cli(make_args1("help")).to_i64, 0, "bare help exits 0")
+  t.assert_eq_i64(cli.run_cli(make_args1("-h")).to_i64, 0, "-h exits 0")
+  t.assert_eq_i64(cli.run_cli(make_args1("--help")).to_i64, 0, "--help exits 0")
+  t.assert_eq_i64(cli.run_cli(make_args2("samm-linux", "version")).to_i64, 0, "argv version exits 0")
+  t.assert_eq_i64(cli.run_cli(make_args1("-v")).to_i64, 0, "-v exits 0")
+  t.assert_eq_i64(cli.run_cli(make_args1("--version")).to_i64, 0, "--version exits 0")
+
+  t.assert(cli.run_cli(make_args2("samm-linux", "unknown-cmd")) != 0, "argv unknown command fails")
+  t.assert(cli.run_cli(make_args1("unknown-cmd")) != 0, "bare unknown command fails")
+  t.assert(cli.run_cli(make_args1("enable")) != 0, "enable without args fails")
+  t.assert(cli.run_cli(make_args2("install", "demo.7z")) != 0, "install 7z returns non-zero")
+  t.assert(cli.run_cli(make_args2("install", "demo.rar")) != 0, "install rar returns non-zero")
+end

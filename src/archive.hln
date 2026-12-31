@@ -1,0 +1,336 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 buntatoes
+#
+# Safe archive detection and bounded ZIP extraction for samm-linux.
+# Enforces strict ZipSlip validation, symlink checks, and size limits before writing.
+
+import "std/result" as res
+import "std/fs" as fs
+import "std/path" as path
+import "std/str" as str
+import "std/compress/zip" as zip
+
+priv const max_zip_entries: Usize = 16384
+priv const max_entry_bytes: U64 = 268435456
+priv const max_total_bytes: U64 = 1073741824
+priv const copy_buf_bytes: Usize = 65536
+
+@[nogc]
+priv def is_ascii_alpha(c: U8) -> Bool
+  (c >= 'A' and c <= 'Z') or (c >= 'a' and c <= 'z')
+end
+
+@[nogc]
+priv def is_safe_folder_char(c: U8) -> Bool
+  is_ascii_alpha(c) or (c >= '0' and c <= '9') or c == '-' or c == '_' or c == '.' or c == ' '
+end
+
+@[nogc]
+def is_safe_rel_path(entry: String) -> Bool
+  if entry.len == 0
+    return false
+  end
+  # Reject Windows drive letters like C:foo or c:/bar
+  if entry.len >= 2 and is_ascii_alpha(entry[0]) and entry[1] == ':'
+    return false
+  end
+  # Reject leading slash
+  if entry[0] == '/'
+    return false
+  end
+
+  i: Usize = 0
+  seg_start: Usize = 0
+  real_segments: Usize = 0
+
+  while i <= entry.len
+    at_end = (i == entry.len)
+    is_delim = false
+    if !at_end
+      c = entry[i]
+      if c == 0 or c == '\\'
+        return false
+      end
+      if c == '/'
+        is_delim = true
+      end
+    end
+
+    if at_end or is_delim
+      seg_len = i - seg_start
+      if seg_len == 0
+        # Allow only a single trailing slash for directory entries
+        if !at_end
+          return false
+        end
+      elsif seg_len == 2 and entry[seg_start] == '.' and entry[seg_start + 1] == '.'
+        return false
+      elsif !(seg_len == 1 and entry[seg_start] == '.')
+        real_segments += 1
+      end
+      seg_start = i + 1
+    end
+    i += 1
+  end
+
+  real_segments > 0
+end
+
+def normalize_rel_segments(entry: String) -> Array[String]
+  out = Array[String].new()
+  seg_start: Usize = 0
+  i: Usize = 0
+  while i <= entry.len
+    if i == entry.len or entry[i] == '/'
+      if i > seg_start
+        seg = entry.slice(seg_start, i).to_string
+        if seg != "."
+          out.push(seg)
+        end
+      end
+      seg_start = i + 1
+    end
+    i += 1
+  end
+  out
+end
+
+def detect_archive_kind(arc_path: String) -> String
+  ext = str.to_lower(path.extension(arc_path))
+  if ext == ".zip"
+    return "zip"
+  elsif ext == ".7z"
+    return "7z"
+  elsif ext == ".rar"
+    return "rar"
+  end
+  "unknown"
+end
+
+def archive_kind_notice(kind: String) -> String
+  if kind == "7z"
+    return ".7z archives are not extracted natively yet; extract with system 7z and copy the folder into your mods directory, or repack as .zip."
+  elsif kind == "rar"
+    return ".rar archives are not extracted natively yet; extract with system unrar and copy the folder into your mods directory, or repack as .zip."
+  end
+  "Unsupported archive format; only .zip archives are supported directly."
+end
+
+priv def sanitize_folder_name(raw: String) -> String
+  buf = Array[U8].new()
+  i: Usize = 0
+  while i < raw.len
+    c = raw[i]
+    if is_safe_folder_char(c)
+      buf.push(c)
+    else
+      buf.push('_')
+    end
+    i += 1
+  end
+  cleaned = str.trim_right(str.trim(buf.as_slice.to_string), ".")
+  if cleaned.len == 0 or cleaned == "." or cleaned == ".."
+    return ""
+  end
+  cleaned
+end
+
+priv def is_within_dir(base_real: String, target_real: String) -> Bool
+  if base_real == "/"
+    return str.starts_with(target_real, "/")
+  end
+  target_real == base_real or str.starts_with(target_real, base_real + "/")
+end
+
+priv def ensure_safe_dir_chain(base_real: String, segments: Array[String], count: Usize) -> res.Result[String, String]
+  cur = base_real
+  i: Usize = 0
+  while i < count
+    seg = segments[i]
+    if seg.len == 0 or seg == "." or seg == ".." or str.contains(seg, "/") or str.contains(seg, "\\")
+      return res.Result[String, String].err("unsafe directory segment in archive")
+    end
+    cur = path.join(cur, seg)
+    if fs.is_symlink(cur)
+      return res.Result[String, String].err("refusing to traverse symlink inside mods directory")
+    end
+    if fs.exists(cur)
+      if !fs.is_dir(cur)
+        return res.Result[String, String].err("path collision: expected directory at '#{seg}'")
+      end
+    else
+      if !fs.mkdir(cur) and !fs.is_dir(cur)
+        return res.Result[String, String].err("failed to create directory '#{cur}'")
+      end
+    end
+    i += 1
+  end
+  real_cur = fs.realpath(cur)?
+  if !is_within_dir(base_real, real_cur)
+    return res.Result[String, String].err("destination path escaped mods directory")
+  end
+  res.Result[String, String].ok(real_cur)
+end
+
+priv def build_entry_segments(wrap_folder: String, entry_name: String) -> Array[String]
+  out = Array[String].new()
+  if wrap_folder.len > 0
+    out.push(wrap_folder)
+  end
+  parts = normalize_rel_segments(entry_name)
+  i: Usize = 0
+  while i < parts.len
+    out.push(parts[i])
+    i += 1
+  end
+  out
+end
+
+def install_zip_archive(zip_path: String, mods_dir: String) -> res.Result[String, String]
+  if zip_path.len == 0
+    return res.Result[String, String].err("archive path is empty")
+  end
+  if mods_dir.len == 0
+    return res.Result[String, String].err("mods directory path is empty")
+  end
+  if detect_archive_kind(zip_path) != "zip"
+    kind = detect_archive_kind(zip_path)
+    return res.Result[String, String].err(archive_kind_notice(kind))
+  end
+
+  arc = zip.open_file(zip_path)?
+  defer arc.close()
+
+  if arc.entries.len == 0
+    return res.Result[String, String].err("zip archive is empty")
+  end
+  if arc.entries.len > max_zip_entries
+    return res.Result[String, String].err("zip archive contains too many entries")
+  end
+
+  # Validate every entry and detect whether the archive shares one top-level folder.
+  declared_total: U64 = 0
+  common_root = ""
+  has_common_root = true
+  saw_nested_root = false
+
+  i: Usize = 0
+  while i < arc.entries.len
+    entry = arc.entries[i]
+    if !is_safe_rel_path(entry.name)
+      return res.Result[String, String].err("unsafe path in archive: '#{entry.name}'")
+    end
+    if entry.uncomp_size > max_entry_bytes
+      return res.Result[String, String].err("archive entry exceeds size limit: '#{entry.name}'")
+    end
+    if declared_total > max_total_bytes - entry.uncomp_size
+      return res.Result[String, String].err("archive exceeds total extraction size limit")
+    end
+    declared_total += entry.uncomp_size
+
+    segs = normalize_rel_segments(entry.name)
+    if segs.len == 0
+      return res.Result[String, String].err("unsafe path in archive: '#{entry.name}'")
+    end
+    if entry.is_dir or segs.len > 1
+      saw_nested_root = true
+    end
+    if i == 0
+      common_root = segs[0]
+    elsif segs[0] != common_root
+      has_common_root = false
+    end
+    i += 1
+  end
+
+  wrap_folder = ""
+  install_folder = ""
+  if has_common_root and saw_nested_root and common_root.len > 0
+    install_folder = common_root
+  else
+    install_folder = sanitize_folder_name(path.stem(zip_path))
+    if install_folder.len == 0 or !is_safe_rel_path(install_folder)
+      return res.Result[String, String].err("could not derive a safe mod folder name from archive")
+    end
+    wrap_folder = install_folder
+  end
+
+  if !fs.mkdir_all(mods_dir)
+    return res.Result[String, String].err("failed to create mods directory '#{mods_dir}'")
+  end
+  mods_real = fs.realpath(mods_dir)?
+
+  buf = Heap.alloc_slice[U8](copy_buf_bytes)
+  defer Heap.free_slice(buf)
+  written_total: U64 = 0
+
+  j: Usize = 0
+  while j < arc.entries.len
+    entry = arc.entries[j]
+    segs = build_entry_segments(wrap_folder, entry.name)
+    if segs.len == 0
+      return res.Result[String, String].err("invalid normalized archive entry")
+    end
+
+    if entry.is_dir
+      _ = ensure_safe_dir_chain(mods_real, segs, segs.len)?
+    else
+      parent_real = ensure_safe_dir_chain(mods_real, segs, segs.len - 1)?
+      file_name = segs[segs.len - 1]
+      dest_file = path.join(parent_real, file_name)
+      if fs.is_symlink(dest_file)
+        return res.Result[String, String].err("refusing to overwrite symlink inside mods directory")
+      end
+      if fs.is_dir(dest_file)
+        return res.Result[String, String].err("path collision: expected file at '#{file_name}'")
+      end
+
+      er = arc.open_entry(entry)?
+      out_f = fs.open_create(dest_file)
+      match out_f
+      when .err(e)
+        er.close()
+        return res.Result[String, String].err(e)
+      when .ok(f)
+        entry_written: U64 = 0
+        while true
+          read_res = er.read(buf)
+          match read_res
+          when .err(re)
+            f.close()
+            er.close()
+            _ = fs.remove(dest_file)
+            return res.Result[String, String].err(re)
+          when .ok(n)
+            if n == 0
+              break
+            end
+            nu = n.to_u64
+            if entry_written > max_entry_bytes - nu or written_total > max_total_bytes - nu
+              f.close()
+              er.close()
+              _ = fs.remove(dest_file)
+              return res.Result[String, String].err("decompressed archive output exceeded size limit")
+            end
+            wr_res = f.write_all(buf.slice(0, n))
+            match wr_res
+            when .err(we)
+              f.close()
+              er.close()
+              _ = fs.remove(dest_file)
+              return res.Result[String, String].err(we)
+            when .ok(_)
+              entry_written += nu
+              written_total += nu
+            end
+          end
+        end
+        f.close()
+        er.close()
+      end
+    end
+    j += 1
+  end
+
+  res.Result[String, String].ok(install_folder)
+end

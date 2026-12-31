@@ -1,0 +1,166 @@
+# SPDX-License-Identifier: MIT
+
+import fs
+import result
+import str
+
+struct IniEntry
+  key: String
+  val: String
+end
+
+struct IniSection
+  name: String
+  entries: Array[IniEntry]
+end
+
+class IniDoc
+  sections: Array[IniSection]
+
+  def initialize(@sections: Array[IniSection] = Array[IniSection].new())
+  end
+end
+
+priv def strip_bom(text: String) -> String
+  if text.len >= 3 and text[0] == 0xEF and text[1] == 0xBB and text[2] == 0xBF
+    return text.slice(3, text.len).to_string
+  end
+  text
+end
+
+priv def find_section_idx(doc: IniDoc, section: String) -> I64
+  i: Usize = 0
+  while i < doc.sections.len
+    if str.equal_fold(doc.sections[i].name, section)
+      return i.to_i64
+    end
+    i += 1
+  end
+  -1
+end
+
+priv def ensure_section(doc: IniDoc, section: String) -> Usize
+  idx = find_section_idx(doc, section)
+  if idx >= 0
+    return idx.to_usize
+  end
+  doc.sections.push(IniSection.new(section, Array[IniEntry].new()))
+  doc.sections.len - 1
+end
+
+priv def find_first_eq(s: String) -> I64
+  i: Usize = 0
+  while i < s.len
+    if s[i] == '='
+      return i.to_i64
+    end
+    i += 1
+  end
+  -1
+end
+
+def get_val(doc: IniDoc, section: String, key: String) -> String?
+  sidx = find_section_idx(doc, section)
+  if sidx < 0
+    return nil
+  end
+  entries = doc.sections[sidx.to_usize].entries
+  i: Usize = 0
+  while i < entries.len
+    if str.equal_fold(entries[i].key, key)
+      return entries[i].val
+    end
+    i += 1
+  end
+  nil
+end
+
+def set_val(doc: IniDoc, section: String, key: String, val: String) -> Void
+  sidx = ensure_section(doc, section)
+  sec = doc.sections[sidx]
+  entries = sec.entries
+  i: Usize = 0
+  while i < entries.len
+    if str.equal_fold(entries[i].key, key)
+      entries[i] = IniEntry.new(entries[i].key, val)
+      doc.sections[sidx] = IniSection.new(sec.name, entries)
+      return
+    end
+    i += 1
+  end
+  entries.push(IniEntry.new(key, val))
+  doc.sections[sidx] = IniSection.new(sec.name, entries)
+end
+
+def parse_ini(text: String) -> IniDoc
+  doc = IniDoc.new()
+  cleaned = strip_bom(text)
+  lines = str.split(cleaned, '\n')
+  current_section = ""
+
+  i: Usize = 0
+  while i < lines.len
+    raw = lines[i]
+    line = str.trim(raw)
+    if line.len > 0 and line[0] != ';' and line[0] != '#'
+      if line[0] == '[' and line[line.len - 1] == ']' and line.len >= 2
+        sec_name = str.trim(line.slice(1, line.len - 1).to_string)
+        current_section = sec_name
+        _ = ensure_section(doc, sec_name)
+      else
+        eq = find_first_eq(line)
+        if eq > 0
+          eq_u = eq.to_usize
+          k = str.trim(line.slice(0, eq_u).to_string)
+          v = str.trim(line.slice(eq_u + 1, line.len).to_string)
+          if k.len > 0
+            set_val(doc, current_section, k, v)
+          end
+        end
+      end
+    end
+    i += 1
+  end
+  doc
+end
+
+def serialize_ini(doc: IniDoc) -> String
+  lines = Array[String].new()
+  si: Usize = 0
+  while si < doc.sections.len
+    sec = doc.sections[si]
+    if lines.len > 0 and (sec.name.len > 0 or sec.entries.len > 0)
+      lines.push("")
+    end
+    if sec.name.len > 0
+      lines.push("[#{sec.name}]")
+    end
+    ei: Usize = 0
+    while ei < sec.entries.len
+      e = sec.entries[ei]
+      lines.push("#{e.key}=#{e.val}")
+      ei += 1
+    end
+    si += 1
+  end
+  if lines.len == 0
+    return ""
+  end
+  str.join(lines, "\n") + "\n"
+end
+
+def read_ini_file(path: String) -> Result[IniDoc, String]
+  content = fs.read_file(path)
+  if content == nil
+    return Result[IniDoc, String].err("failed to read INI file: #{path}")
+  end
+  Result[IniDoc, String].ok(parse_ini(content))
+end
+
+def write_ini_file(path: String, doc: IniDoc) -> Result[Bool, String]
+  text = serialize_ini(doc)
+  if !fs.write_file(path, text)
+    return Result[Bool, String].err("failed to write INI file: #{path}")
+  end
+  Result[Bool, String].ok(true)
+end

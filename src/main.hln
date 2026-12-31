@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 buntatoes
+#
+# Entry point for samm-linux.
+# Runs CLI subcommands when arguments are supplied, or launches the native hlgui UI.
+
+import "std/env" as env
+import "cli" as cli
+import "gui" as gui
+
+def main() -> I32
+  args = env.args()
+  if args.len <= 1
+    rc = gui.run_gui()
+    if rc != 0
+      help_args = Array[String].new()
+      help_args.push("help")
+      _ = cli.run_cli(help_args)
+    end
+    return rc
+  end
+  cli.run_cli(args)
+end
