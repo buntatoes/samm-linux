@@ -8,7 +8,7 @@ Thank you for contributing to samm-linux.
 - Do not submit game assets, proprietary DLLs, Steam SDK files, or trademarked logos.
 - Do not add `ptrace` attachment, external memory injection, in-process hooking, or code that edits Steam's own configuration files.
 - Use standard OS environment variables (`XDG_DATA_HOME`, `XDG_CONFIG_HOME`, `HOME`) instead of hardcoded user paths.
-- Contributions are accepted under the MIT License.
+- Contributions are accepted under the [MIT License](LICENSE). By opening a pull request, you confirm your changes are original work (or properly attributed permissive-licensed code) that you have the right to submit under the MIT License.
 
 ## Testing
 
