@@ -232,11 +232,18 @@ if [ "$NO_DESKTOP" -eq 0 ] && [ "$(uname -s)" = "Linux" ]; then
   ICON_DIR="$DATA_HOME/icons/hicolor/scalable/apps"
   mkdir -p "$APPS_DIR" "$ICON_DIR"
   cat > "$ICON_DIR/samm-linux.svg" <<'EOF'
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
-  <rect x="8" y="8" width="112" height="112" rx="24" fill="#1e2430" stroke="#3b4559" stroke-width="4"/>
-  <path d="M64 26 L100 45 L64 64 L28 45 Z" fill="#6aa0ff"/>
-  <path d="M28 60 L64 79 L100 60 L100 71 L64 90 L28 71 Z" fill="#90b8f8" opacity="0.88"/>
-  <path d="M28 78 L64 97 L100 78 L100 89 L64 108 L28 89 Z" fill="#c7dcfb" opacity="0.72"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <mask id="ring-gaps">
+      <rect width="512" height="512" fill="white"/>
+      <line x1="126" y1="386" x2="386" y2="126" stroke="black" stroke-width="26"/>
+      <polygon points="18,196 318,196 290,236 18,236" fill="black"/>
+      <polygon points="222,276 494,276 494,316 194,316" fill="black"/>
+    </mask>
+  </defs>
+  <circle cx="256" cy="256" r="142" fill="none" stroke="#facc15" stroke-width="56" mask="url(#ring-gaps)"/>
+  <polygon points="56,192 296,192 260,240 20,240" fill="#2563eb"/>
+  <polygon points="252,272 492,272 456,320 216,320" fill="#ef4444"/>
 </svg>
 EOF
   cat > "$APPS_DIR/samm-linux.desktop" <<EOF

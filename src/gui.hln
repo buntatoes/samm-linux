@@ -1,20 +1,83 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 buntatoes
 #
-# Native hlgui desktop interface for samm-linux.
-# Original neutral dark UI using hlgui primitives (zero third-party logos or assets).
+# Native hlgui desktop interface for samm-linux (Sonic Adventure 2).
+# Custom Speed Ring dark palette (cobalt blue, gold, red on deep navy slate),
+# search/filter bar, canvas-drawn mod cards, SA2ModLoader.ini sync,
+# in-app ZIP installer modal, and copyable Steam Launch Options.
 
 import "std/env" as env
+import "std/fs" as fs
 import "std/process" as process
+import "std/str" as str
+import "hlgraphics/color" as color
+import "hlgraphics/canvas" as canvas
 import "hlgui/app" as app
+import "hlgui/theme" as th
 import "hlgui/ui" as ui
+import "archive" as archive
 import "steam" as steam
 import "mods" as mods
 
-priv const gui_default_width: I32 = 1040
-priv const gui_default_height: I32 = 660
+priv const gui_default_width: I32 = 1200
+priv const gui_default_height: I32 = 820
 priv const gui_default_profile: String = "default"
+priv const gui_game_id: String = "sa2"
 priv const gui_max_conflicts_shown: Usize = 4
+
+priv const filter_all: I32 = 0
+priv const filter_enabled: I32 = 1
+priv const filter_disabled: I32 = 2
+priv const filter_conflicts: I32 = 3
+
+priv def samm_cobalt() -> color.Color
+  color.color_from_hex(0x2563EB)
+end
+
+priv def samm_gold() -> color.Color
+  color.color_from_hex(0xFACC15)
+end
+
+priv def samm_red() -> color.Color
+  color.color_from_hex(0xEF4444)
+end
+
+priv def samm_emerald() -> color.Color
+  color.color_from_hex(0x22C55E)
+end
+
+priv def samm_theme() -> color.Theme
+  color.Theme.new(
+    color.color_from_hex(0x0B1120),
+    color.color_from_hex(0x111B2E),
+    color.color_from_hex(0x141E33),
+    color.color_from_hex(0x18243E),
+    color.color_from_hex(0x253553),
+    color.rgba(255, 255, 255, 18),
+    color.color_from_hex(0xF8FAFC),
+    color.color_from_hex(0x94A3B8),
+    color.color_from_hex(0x2563EB),
+    color.color_from_hex(0x3B82F6),
+    color.color_from_hex(0x60A5FA),
+    color.color_from_hex(0x1D4ED8),
+    color.color_from_hex(0xF8FAFC),
+    color.color_from_hex(0x1B2942),
+    color.color_from_hex(0x253759),
+    color.color_from_hex(0x16223A),
+    color.color_from_hex(0x0C1425),
+    color.color_from_hex(0x3B82F6),
+    color.color_from_hex(0x22C55E),
+    color.color_from_hex(0xFACC15),
+    color.color_from_hex(0xEF4444),
+    color.rgba(2, 6, 23, 140),
+    10,
+    true
+  )
+end
+
+priv def samm_style() -> th.ThemeStyle
+  th.ThemeStyle.new(1, 12, 8, 8, th.theme_font_sans(), th.theme_font_sans(), true)
+end
 
 priv def truncate_text(s: String, max_len: Usize) -> String
   if s.len <= max_len
@@ -24,6 +87,42 @@ priv def truncate_text(s: String, max_len: Usize) -> String
     return s.slice(0, max_len).to_string
   end
   s.slice(0, max_len - 3).to_string + "..."
+end
+
+priv def wrap_lines(text: String, max_chars: Usize, max_lines: Usize) -> Array[String]
+  out = Array[String].new()
+  if text.len == 0 or max_chars == 0 or max_lines == 0
+    return out
+  end
+  pos: Usize = 0
+  while pos < text.len and out.len < max_lines
+    while pos < text.len and (text[pos] == ' ' or text[pos] == '\n' or text[pos] == '\r')
+      pos += 1
+    end
+    if pos >= text.len
+      break
+    end
+    rem = text.len - pos
+    if rem <= max_chars
+      out.push(text.slice(pos, text.len).to_string)
+      break
+    end
+    if out.len + 1 == max_lines
+      out.push(truncate_text(text.slice(pos, text.len).to_string, max_chars))
+      break
+    end
+    end_pos = pos + max_chars
+    cut = end_pos
+    while cut > pos and text[cut] != ' ' and text[cut] != '\n'
+      cut -= 1
+    end
+    if cut == pos
+      cut = end_pos
+    end
+    out.push(text.slice(pos, cut).to_string)
+    pos = cut
+  end
+  out
 end
 
 priv def has_display_env() -> Bool
@@ -43,39 +142,162 @@ priv def print_headless_fallback() -> Void
   process.eputs("Use CLI subcommands instead: samm-linux scan, samm-linux list, samm-linux enable, samm-linux install, samm-linux launch-hint")
 end
 
+priv def draw_speed_ring_mark(c: Ptr[canvas.Canvas], cx: I32, cy: I32, r_outer: I32, bg_col: color.Color) -> Void
+  r_inner = (r_outer * 58) / 100
+  if r_inner < 4
+    r_inner = 4
+  end
+  # Open gold ring
+  canvas.canvas_fill_circle(c, cx, cy, r_outer, samm_gold())
+  canvas.canvas_fill_circle(c, cx, cy, r_inner, bg_col)
+  # Diagonal gap slices matching assets/samm-linux.svg
+  gap_w = (r_outer.to_f32 * 0.20.to_f32)
+  if gap_w < 2.0.to_f32
+    gap_w = 2.0.to_f32
+  end
+  canvas.canvas_draw_line_aa(c, cx - r_outer, cy + r_outer, cx + r_outer, cy - r_outer, gap_w, bg_col)
+  # Horizontal bar cutouts + cobalt/red speed bars
+  bar_h = (r_outer * 28) / 100
+  if bar_h < 3
+    bar_h = 3
+  end
+  top_y = cy - (r_outer * 34) / 100
+  bot_y = cy + (r_outer * 8) / 100
+  canvas.canvas_fill_rect(c, canvas.Rect.new(cx - r_outer - 5, top_y - 2, r_outer + 7, bar_h + 4), bg_col)
+  canvas.canvas_fill_rect(c, canvas.Rect.new(cx - 2, bot_y - 2, r_outer + 7, bar_h + 4), bg_col)
+  slant = (bar_h * 2) / 3
+  sy: I32 = 0
+  while sy < bar_h
+    shift = (sy * slant) / bar_h
+    canvas.canvas_fill_rect(c, canvas.Rect.new(cx - r_outer - 3 - shift, top_y + sy, r_outer + 6, 1), samm_cobalt())
+    canvas.canvas_fill_rect(c, canvas.Rect.new(cx - 1 - shift, bot_y + sy, r_outer + 6, 1), samm_red())
+    sy += 1
+  end
+end
+
+priv def mod_has_conflict(folder: String, conflicts: Array[mods.ModConflict]) -> Bool
+  i: Usize = 0
+  while i < conflicts.len
+    c = conflicts[i]
+    if c.mod_a == folder or c.mod_b == folder
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+priv def mod_matches_query(m: mods.ModInfo, q_lower: String) -> Bool
+  if q_lower.len == 0
+    return true
+  end
+  if str.contains(str.to_lower(m.name), q_lower)
+    return true
+  end
+  if str.contains(str.to_lower(m.folder), q_lower)
+    return true
+  end
+  if str.contains(str.to_lower(m.author), q_lower)
+    return true
+  end
+  if str.contains(str.to_lower(m.category), q_lower)
+    return true
+  end
+  false
+end
+
+priv def mod_matches_filter(m: mods.ModInfo, filter_mode: I32, conflicts: Array[mods.ModConflict]) -> Bool
+  if filter_mode == filter_enabled
+    return m.enabled
+  elsif filter_mode == filter_disabled
+    return !m.enabled
+  elsif filter_mode == filter_conflicts
+    return mod_has_conflict(m.folder, conflicts)
+  end
+  true
+end
+
+priv def try_pick_zip_dialog() -> String
+  if process.look_path("zenity") != nil
+    args = Array[String].new()
+    args.push("--file-selection")
+    args.push("--title=Select SA2 Mod Archive (.zip)")
+    args.push("--file-filter=ZIP archives (*.zip) | *.zip *.ZIP")
+    out_res = process.capture("zenity", args)
+    match out_res
+    when .ok(res)
+      if res.status == 0
+        return str.trim(res.stdout)
+      end
+    when .err(_)
+    end
+    return ""
+  end
+  if process.look_path("kdialog") != nil
+    args = Array[String].new()
+    args.push("--getopenfilename")
+    args.push(".")
+    args.push("*.zip *.ZIP | ZIP archives")
+    out_res = process.capture("kdialog", args)
+    match out_res
+    when .ok(res)
+      if res.status == 0
+        return str.trim(res.stdout)
+      end
+    when .err(_)
+    end
+    return ""
+  end
+  ""
+end
+
 class GuiState
   games: Array[steam.GameInstall]
-  active_game_idx: I32
   active_order: Array[String]
   mod_list: Array[mods.ModInfo]
   conflicts: Array[mods.ModConflict]
   selected_idx: I32
   current_mods_dir: String
+  current_loader_ini: String
+  loader_ini_status: String
   launch_hint: String
+  search_query: String
+  filter_mode: I32
   status_line: String
+  toast_msg: String
+  toast_kind: ui.ToastKind
+  install_modal_open: Bool
+  install_zip_path: String
+  is_preview: Bool
 
-  def initialize()
-    @games = steam.discover_games()
-    @active_game_idx = 0
+  def initialize(preview_mode: Bool = false)
+    @games = Array[steam.GameInstall].new()
     @active_order = Array[String].new()
     @mod_list = Array[mods.ModInfo].new()
     @conflicts = Array[mods.ModConflict].new()
     @selected_idx = 0
     @current_mods_dir = ""
-    @launch_hint = ""
+    @current_loader_ini = ""
+    @loader_ini_status = "Missing"
+    @launch_hint = "WINEDLLOVERRIDES=\"DATA_DLL=n,b\" %command%"
+    @search_query = ""
+    @filter_mode = filter_all
     @status_line = "Ready"
-    self.reload_game()
-  end
-
-  def active_game_id() -> String
-    "sa2"
+    @toast_msg = ""
+    @toast_kind = ui.ToastKind.info
+    @install_modal_open = false
+    @install_zip_path = ""
+    @is_preview = preview_mode
+    if !preview_mode
+      @games = steam.discover_games()
+      self.reload_game()
+    end
   end
 
   def find_active_game() -> steam.GameInstall?
-    gid = self.active_game_id()
     i: Usize = 0
     while i < @games.len
-      if @games[i].id == gid
+      if @games[i].id == gui_game_id
         return @games[i]
       end
       i += 1
@@ -83,9 +305,36 @@ class GuiState
     nil
   end
 
+  def refresh_loader_status() -> Void
+    if @current_loader_ini.len == 0 or !fs.is_file(@current_loader_ini)
+      @loader_ini_status = "Missing"
+    elsif mods.loader_ini_matches(@current_loader_ini, @active_order)
+      @loader_ini_status = "Synced"
+    else
+      @loader_ini_status = "Pending"
+    end
+  end
+
+  def enabled_count() -> Usize
+    n: Usize = 0
+    i: Usize = 0
+    while i < @mod_list.len
+      if @mod_list[i].enabled
+        n += 1
+      end
+      i += 1
+    end
+    n
+  end
+
+  def set_toast(msg: String, kind: ui.ToastKind) -> Void
+    @toast_msg = msg
+    @toast_kind = kind
+    @status_line = msg
+  end
+
   def reload_game() -> Void
-    gid = self.active_game_id()
-    prof_res = mods.load_profile(gid, gui_default_profile)
+    prof_res = mods.load_profile(gui_game_id, gui_default_profile)
     match prof_res
     when .ok(p)
       @active_order = p.active_mods
@@ -96,16 +345,20 @@ class GuiState
     g = self.find_active_game()
     if g != nil
       @current_mods_dir = g.mods_dir
+      @current_loader_ini = g.loader_ini
       @launch_hint = steam.launch_option_hint(g)
       @mod_list = mods.scan_mods(g.mods_dir, @active_order)
       @conflicts = mods.detect_conflicts(@mod_list)
-      @status_line = "Loaded #{@mod_list.len} mod(s) for #{g.name} (#{@conflicts.len} conflict(s))."
+      self.refresh_loader_status()
+      @status_line = "Loaded #{@mod_list.len} mod(s) for Sonic Adventure 2 (#{@conflicts.len} conflict(s))."
     else
       @current_mods_dir = ""
+      @current_loader_ini = ""
+      @loader_ini_status = "Missing"
       @launch_hint = "WINEDLLOVERRIDES=\"DATA_DLL=n,b\" %command%"
       @mod_list = Array[mods.ModInfo].new()
       @conflicts = Array[mods.ModConflict].new()
-      @status_line = "No Steam/Proton install discovered for Sonic Adventure 2 (213610)."
+      @status_line = "No Steam/Proton install found for Sonic Adventure 2 (213610)."
     end
 
     if @mod_list.len == 0
@@ -118,19 +371,19 @@ class GuiState
   end
 
   def persist_and_rescan(msg: String) -> Void
-    gid = self.active_game_id()
-    prof = mods.ModProfile.new(gui_default_profile, gid, @active_order)
+    prof = mods.ModProfile.new(gui_default_profile, gui_game_id, @active_order)
     res = mods.save_profile(prof)
     match res
     when .err(e)
-      @status_line = "Save failed: #{e}"
+      self.set_toast("Save failed: #{e}", ui.ToastKind.error)
       return
     when .ok(_)
       if @current_mods_dir.len > 0
         @mod_list = mods.scan_mods(@current_mods_dir, @active_order)
         @conflicts = mods.detect_conflicts(@mod_list)
       end
-      @status_line = msg
+      self.refresh_loader_status()
+      self.set_toast(msg, ui.ToastKind.success)
     end
   end
 
@@ -144,16 +397,16 @@ class GuiState
     if !next_enabled
       state_lbl = "Disabled"
     end
-    self.persist_and_rescan("#{state_lbl} '#{m.folder}'.")
+    self.persist_and_rescan("#{state_lbl} '#{m.folder}' (click Sync INI to apply to SA2ModLoader.ini).")
   end
 
-  def move_selected(delta: I32) -> Void
-    if @selected_idx < 0 or @selected_idx.to_usize >= @mod_list.len
+  def move_mod_idx(idx: I32, delta: I32) -> Void
+    if idx < 0 or idx.to_usize >= @mod_list.len
       return
     end
-    m = @mod_list[@selected_idx.to_usize]
+    m = @mod_list[idx.to_usize]
     if !m.enabled
-      @status_line = "Enable '#{m.folder}' before reordering."
+      self.set_toast("Enable '#{m.folder}' before reordering.", ui.ToastKind.warning)
       return
     end
     cur_pos: I64 = -1
@@ -168,7 +421,12 @@ class GuiState
     if cur_pos < 0
       return
     end
-    target = cur_pos + delta.to_i64
+    target: I64 = 0
+    if delta < -900
+      target = 0
+    else
+      target = cur_pos + delta.to_i64
+    end
     if target < 0
       target = 0
     end
@@ -180,7 +438,624 @@ class GuiState
       target = max_pos
     end
     @active_order = mods.move_mod(@active_order, m.folder, target)
-    self.persist_and_rescan("Moved '#{m.folder}' to position ##{target}.")
+    self.persist_and_rescan("Moved '#{m.folder}' to load slot ##{target}.")
+    # Keep selection tracking the moved mod
+    ni: Usize = 0
+    while ni < @mod_list.len
+      if @mod_list[ni].folder == m.folder
+        @selected_idx = ni.to_i32
+        break
+      end
+      ni += 1
+    end
+  end
+
+  def do_sync_ini() -> Void
+    if @current_loader_ini.len == 0
+      self.set_toast("No SA2ModLoader.ini path detected.", ui.ToastKind.warning)
+      return
+    end
+    sres = mods.sync_loader_ini(@current_loader_ini, @active_order)
+    match sres
+    when .ok(_)
+      self.refresh_loader_status()
+      self.set_toast("Synced #{@active_order.len} mod(s) to SA2ModLoader.ini.", ui.ToastKind.success)
+    when .err(e)
+      self.set_toast("Sync failed: #{e}", ui.ToastKind.error)
+    end
+  end
+
+  def do_install_zip(zip_path_raw: String) -> Void
+    zp = str.trim(zip_path_raw)
+    if zp.len == 0
+      self.set_toast("Enter a path to a .zip mod archive.", ui.ToastKind.warning)
+      return
+    end
+    if @current_mods_dir.len == 0
+      self.set_toast("No SA2 mods directory detected.", ui.ToastKind.warning)
+      return
+    end
+    kind = archive.detect_archive_kind(zp)
+    if kind != "zip"
+      self.set_toast(archive.archive_kind_notice(kind), ui.ToastKind.warning)
+      return
+    end
+    ires = archive.install_zip_archive(zp, @current_mods_dir)
+    match ires
+    when .ok(folder)
+      @mod_list = mods.scan_mods(@current_mods_dir, @active_order)
+      @conflicts = mods.detect_conflicts(@mod_list)
+      @install_modal_open = false
+      @install_zip_path = ""
+      self.set_toast("Installed '#{folder}' into SA2 mods folder.", ui.ToastKind.success)
+    when .err(e)
+      self.set_toast("Install failed: #{e}", ui.ToastKind.error)
+    end
+  end
+end
+
+priv def draw_header(u: Ptr[ui.Ui], st: GuiState, backend_name: String) -> Bool
+  clicked_launch = false
+  hdr = u.allocate(0, 62)
+  hdr_bg = u.theme.panel_header_bg
+  canvas.canvas_fill_rounded_rect(&u.canvas, hdr, 12, hdr_bg, 1, u.theme.panel_border)
+  # Thin tri-color accent strip along bottom edge of header (cobalt / gold / red)
+  seg_w = (hdr.w - 24) / 3
+  canvas.canvas_fill_rect(&u.canvas, canvas.Rect.new(hdr.x + 12, hdr.y + hdr.h - 3, seg_w, 2), samm_cobalt())
+  canvas.canvas_fill_rect(&u.canvas, canvas.Rect.new(hdr.x + 12 + seg_w, hdr.y + hdr.h - 3, seg_w, 2), samm_gold())
+  canvas.canvas_fill_rect(&u.canvas, canvas.Rect.new(hdr.x + 12 + seg_w * 2, hdr.y + hdr.h - 3, hdr.w - 24 - seg_w * 2, 2), samm_red())
+
+  draw_speed_ring_mark(&u.canvas, hdr.x + 34, hdr.y + hdr.h / 2 - 1, 17, hdr_bg)
+  canvas.canvas_draw_text_px(&u.canvas, hdr.x + 64, hdr.y + 12, "SAMM Linux", 19, true, u.theme.text)
+  canvas.canvas_draw_text_px(&u.canvas, hdr.x + 64, hdr.y + 36, "Sonic Adventure 2 (App ID 213610)  ·  Proton Mod Manager", 12, false, u.theme.text_muted)
+
+  # Right-aligned badges & Launch button
+  launch_w: I32 = 132
+  launch_h: I32 = 34
+  launch_r = canvas.Rect.new(hdr.x + hdr.w - 14 - launch_w, hdr.y + (hdr.h - launch_h) / 2 - 1, launch_w, launch_h)
+  hovered = u.is_hovered(launch_r)
+  btn_col = samm_cobalt()
+  if hovered
+    btn_col = u.theme.accent_hover
+  end
+  canvas.canvas_fill_rounded_rect(&u.canvas, launch_r, 8, btn_col, 1, color.color_from_hex(0x60A5FA))
+  ltxt = "Launch SA2"
+  lw = canvas.canvas_measure_text_px(&u.canvas, ltxt, 13, true)
+  lh = canvas.canvas_text_height_px(&u.canvas, 13, true)
+  canvas.canvas_draw_text_px(&u.canvas, launch_r.x + (launch_r.w - lw) / 2, launch_r.y + (launch_r.h - lh) / 2, ltxt, 13, true, color.color_from_hex(0xFFFFFF))
+  if hovered and u.input.mouse_pressed and !u.is_blocked_by_overlay()
+    clicked_launch = true
+  end
+
+  # Compact backend pill left of launch button
+  be_w = canvas.canvas_measure_text_px(&u.canvas, backend_name, 11, true) + 18
+  be_r = canvas.Rect.new(launch_r.x - 10 - be_w, hdr.y + (hdr.h - 24) / 2 - 1, be_w, 24)
+  canvas.canvas_fill_rounded_rect(&u.canvas, be_r, 12, color.rgba(37, 99, 235, 38), 1, color.rgba(96, 165, 250, 90))
+  canvas.canvas_draw_text_px(&u.canvas, be_r.x + 9, be_r.y + 5, backend_name, 11, true, color.color_from_hex(0x93C5FD))
+
+  _ = st
+  clicked_launch
+end
+
+priv def draw_filter_pill(u: Ptr[ui.Ui], label: String, active: Bool, accent: color.Color) -> Bool
+  tw = canvas.canvas_measure_text_px(&u.canvas, label, 12, true)
+  r = u.allocate(tw + 24, 34)
+  hovered = u.is_hovered(r)
+  bg = u.theme.surface
+  bdr = u.theme.panel_border
+  fg = u.theme.text_muted
+  if active
+    bg = color.color_lerp(u.theme.panel_bg, accent, 0.25.to_f32)
+    bdr = accent
+    fg = u.theme.text
+  elsif hovered
+    bg = u.theme.surface_hover
+    fg = u.theme.text
+  end
+  canvas.canvas_fill_rounded_rect(&u.canvas, r, 8, bg, 1, bdr)
+  th_px = canvas.canvas_text_height_px(&u.canvas, 12, true)
+  canvas.canvas_draw_text_px(&u.canvas, r.x + 12, r.y + (r.h - th_px) / 2, label, 12, true, fg)
+  hovered and u.input.mouse_pressed and !u.is_blocked_by_overlay()
+end
+
+priv def build_mod_subtitle(m: mods.ModInfo) -> String
+  parts = ""
+  if m.author.len > 0
+    parts = m.author
+  else
+    parts = m.folder
+  end
+  if m.version.len > 0
+    parts = "#{parts}  ·  v#{m.version}"
+  end
+  if m.category.len > 0
+    parts = "#{parts}  ·  #{m.category}"
+  end
+  parts
+end
+
+priv def render_frame(u: Ptr[ui.Ui], frame: Ptr[app.AppFrame], st: GuiState) -> Void
+  pending_select_idx: I32 = -1
+  pending_toggle_idx: I32 = -1
+  pending_toggle_val = false
+  pending_move_idx: I32 = -1
+  pending_move_delta: I32 = 0
+  pending_refresh = false
+  pending_sync = false
+  pending_launch = false
+  pending_copy = false
+  pending_open_install = false
+  pending_do_install = false
+  pending_browse_zip = false
+  pending_dismiss_toast = false
+
+  if draw_header(u, st, frame.backend_name)
+    pending_launch = true
+  end
+
+  # KPI summary strip
+  total_n = st.mod_list.len
+  on_n = st.enabled_count()
+  conf_n = st.conflicts.len
+  conf_accent = samm_emerald()
+  if conf_n > 0
+    conf_accent = samm_red()
+  end
+  sync_accent = u.theme.text_muted
+  sync_sub = "No SA2ModLoader.ini"
+  if st.loader_ini_status == "Synced"
+    sync_accent = samm_emerald()
+    sync_sub = "Matches active profile"
+  elsif st.loader_ini_status == "Pending"
+    sync_accent = samm_gold()
+    sync_sub = "Click Sync INI to apply"
+  end
+
+  card_gap: I32 = 10
+  card_w = (u.available_width() - card_gap * 3) / 4
+  u.hstack(68, card_gap) do |stats|
+    stats.stat_card("INSTALLED", "#{total_n}", "Mod folders discovered", color.color_from_hex(0x60A5FA), card_w, 68)
+    stats.stat_card("ENABLED", "#{on_n}", "Active in load order", samm_cobalt(), card_w, 68)
+    stats.stat_card("CONFLICTS", "#{conf_n}", "Name or DLL collisions", conf_accent, card_w, 68)
+    stats.stat_card("LOADER INI", st.loader_ini_status, sync_sub, sync_accent, card_w, 68)
+  end
+
+  # Toolbar: live search, filter pills, actions
+  u.hstack(36, 8) do |tb|
+    st.search_query = tb.search_input("samm_search", st.search_query, "Search mods or authors...")
+    if draw_filter_pill(u, "All", st.filter_mode == filter_all, samm_cobalt())
+      st.filter_mode = filter_all
+    end
+    if draw_filter_pill(u, "Enabled", st.filter_mode == filter_enabled, samm_cobalt())
+      st.filter_mode = filter_enabled
+    end
+    if draw_filter_pill(u, "Disabled", st.filter_mode == filter_disabled, u.theme.text_muted)
+      st.filter_mode = filter_disabled
+    end
+    if draw_filter_pill(u, "Conflicts", st.filter_mode == filter_conflicts, samm_red())
+      st.filter_mode = filter_conflicts
+    end
+    tb.push_right(302)
+    if tb.button("+ Install .zip")
+      pending_open_install = true
+    end
+    if tb.accent_button("Sync INI")
+      pending_sync = true
+    end
+    if tb.button("Refresh")
+      pending_refresh = true
+    end
+  end
+
+  # Main 60 / 40 split workspace
+  avail_w = u.available_width()
+  col_gap: I32 = 12
+  left_w = (avail_w * 58) / 100
+  right_w = avail_w - col_gap - left_w
+  toast_h: I32 = 0
+  if st.toast_msg.len > 0
+    toast_h = 48
+  end
+  body_h = u.canvas.height - 236 - toast_h
+  if body_h < 470
+    body_h = 470
+  end
+
+  q_lower = str.to_lower(str.trim(st.search_query))
+
+  u.columns(body_h, col_gap) do |row|
+    # Left panel: custom canvas-drawn mod cards
+    row.panel_w("Load Order & Mods", left_w, body_h) do |lp|
+      if st.current_mods_dir.len > 0
+        lp.muted_label("Folder: #{truncate_text(st.current_mods_dir, 72)}")
+      else
+        lp.muted_label("No SA2 install detected. Launch options and CLI remain available.")
+      end
+
+      scroll_h = body_h - 66
+      if scroll_h < 220
+        scroll_h = 220
+      end
+      lp.scroll_area("samm_mods_cards", 0, scroll_h) do |sp|
+        shown_count: Usize = 0
+        mi: Usize = 0
+        while mi < st.mod_list.len
+          m = st.mod_list[mi]
+          if mod_matches_filter(m, st.filter_mode, st.conflicts) and mod_matches_query(m, q_lower)
+            shown_count += 1
+            is_sel = mi.to_i32 == st.selected_idx
+            is_conf = mod_has_conflict(m.folder, st.conflicts)
+            card_r = sp.allocate(0, 58)
+            card_hov = sp.is_hovered(card_r)
+
+            bg = color.color_from_hex(0x182338)
+            bdr = color.color_from_hex(0x263757)
+            stripe = color.color_from_hex(0x475569)
+            if m.enabled
+              stripe = samm_cobalt()
+              bg = color.color_from_hex(0x192844)
+            end
+            if is_conf
+              stripe = samm_red()
+              bdr = color.rgba(239, 68, 68, 120)
+            end
+            if is_sel
+              bg = color.color_from_hex(0x1F3257)
+              bdr = samm_cobalt()
+              if m.enabled and !is_conf
+                stripe = samm_gold()
+              end
+            elsif card_hov
+              bg = color.color_from_hex(0x202F4D)
+            end
+
+            canvas.canvas_fill_rounded_rect(&sp.canvas, card_r, 8, bg, 1, bdr)
+            canvas.canvas_fill_rounded_rect(&sp.canvas, canvas.Rect.new(card_r.x + 2, card_r.y + 8, 4, card_r.h - 16), 2, stripe, 0, stripe)
+
+            # Order badge pill
+            ord_str = "--"
+            ord_bg = color.rgba(148, 163, 184, 30)
+            ord_fg = sp.theme.text_muted
+            if m.enabled
+              ord_str = "##{m.order}"
+              ord_bg = color.rgba(250, 204, 21, 36)
+              ord_fg = samm_gold()
+            end
+            ord_r = canvas.Rect.new(card_r.x + 14, card_r.y + 17, 38, 24)
+            canvas.canvas_fill_rounded_rect(&sp.canvas, ord_r, 6, ord_bg, 1, color.color_with_alpha(ord_fg, 90))
+            ow = canvas.canvas_measure_text_px(&sp.canvas, ord_str, 11, true)
+            canvas.canvas_draw_text_px(&sp.canvas, ord_r.x + (ord_r.w - ow) / 2, ord_r.y + 5, ord_str, 11, true, ord_fg)
+
+            # Inline controls on right side of card: Down, Up, ON/OFF toggle pill
+            tog_r = canvas.Rect.new(card_r.x + card_r.w - 60, card_r.y + 16, 48, 26)
+            up_r = canvas.Rect.new(tog_r.x - 32, card_r.y + 16, 26, 26)
+            dn_r = canvas.Rect.new(up_r.x - 30, card_r.y + 16, 26, 26)
+
+            # Draw ^ and v reorder buttons (active when enabled)
+            up_hov = sp.is_hovered(up_r)
+            dn_hov = sp.is_hovered(dn_r)
+            ctl_bg = color.color_from_hex(0x111A2C)
+            ctl_bdr = color.color_from_hex(0x2B3D5E)
+            ctl_fg = sp.theme.text_muted
+            if m.enabled
+              ctl_fg = sp.theme.text
+            end
+            dn_bg = ctl_bg
+            if dn_hov and m.enabled
+              dn_bg = sp.theme.surface_hover
+            end
+            up_bg = ctl_bg
+            if up_hov and m.enabled
+              up_bg = sp.theme.surface_hover
+            end
+            canvas.canvas_fill_rounded_rect(&sp.canvas, dn_r, 6, dn_bg, 1, ctl_bdr)
+            canvas.canvas_fill_rounded_rect(&sp.canvas, up_r, 6, up_bg, 1, ctl_bdr)
+            canvas.canvas_draw_text_px(&sp.canvas, dn_r.x + 9, dn_r.y + 6, "v", 12, true, ctl_fg)
+            canvas.canvas_draw_text_px(&sp.canvas, up_r.x + 9, up_r.y + 6, "^", 12, true, ctl_fg)
+
+            # ON/OFF pill toggle
+            tog_hov = sp.is_hovered(tog_r)
+            tog_bg = color.color_from_hex(0x1E293B)
+            tog_bdr = color.color_from_hex(0x475569)
+            tog_fg = sp.theme.text_muted
+            tog_lbl = "OFF"
+            if m.enabled
+              tog_bg = samm_cobalt()
+              tog_bdr = color.color_from_hex(0x60A5FA)
+              tog_fg = color.color_from_hex(0xFFFFFF)
+              tog_lbl = "ON"
+            elsif tog_hov
+              tog_bg = sp.theme.surface_hover
+              tog_fg = sp.theme.text
+            end
+            canvas.canvas_fill_rounded_rect(&sp.canvas, tog_r, 13, tog_bg, 1, tog_bdr)
+            tlw = canvas.canvas_measure_text_px(&sp.canvas, tog_lbl, 11, true)
+            canvas.canvas_draw_text_px(&sp.canvas, tog_r.x + (tog_r.w - tlw) / 2, tog_r.y + 6, tog_lbl, 11, true, tog_fg)
+
+            # Title + status micro-pills + subtitle
+            text_x = ord_r.x + ord_r.w + 12
+            max_title_chars: Usize = 34
+            title_s = truncate_text(m.name, max_title_chars)
+            canvas.canvas_draw_text_px(&sp.canvas, text_x, card_r.y + 10, title_s, 14, true, sp.theme.text)
+            title_w = canvas.canvas_measure_text_px(&sp.canvas, title_s, 14, true)
+            tag_x = text_x + title_w + 8
+            if is_conf and tag_x + 68 < dn_r.x
+              pr = canvas.Rect.new(tag_x, card_r.y + 11, 64, 18)
+              canvas.canvas_fill_rounded_rect(&sp.canvas, pr, 9, color.rgba(239, 68, 68, 42), 1, samm_red())
+              canvas.canvas_draw_text_px(&sp.canvas, pr.x + 8, pr.y + 3, "CONFLICT", 10, true, color.color_from_hex(0xFCA5A5))
+              tag_x = tag_x + 70
+            end
+            if m.dll_file.len > 0 and tag_x + 38 < dn_r.x
+              dr = canvas.Rect.new(tag_x, card_r.y + 11, 34, 18)
+              canvas.canvas_fill_rounded_rect(&sp.canvas, dr, 9, color.rgba(250, 204, 21, 32), 1, samm_gold())
+              canvas.canvas_draw_text_px(&sp.canvas, dr.x + 7, dr.y + 3, "DLL", 10, true, samm_gold())
+            end
+
+            sub_s = truncate_text(build_mod_subtitle(m), 52)
+            canvas.canvas_draw_text_px(&sp.canvas, text_x, card_r.y + 33, sub_s, 12, false, sp.theme.text_muted)
+
+            # Handle click targets inside card (controls take priority over row select)
+            if sp.input.mouse_pressed and !sp.is_blocked_by_overlay()
+              if tog_hov
+                pending_toggle_idx = mi.to_i32
+                pending_toggle_val = !m.enabled
+              elsif up_hov and m.enabled
+                pending_move_idx = mi.to_i32
+                pending_move_delta = -1
+              elsif dn_hov and m.enabled
+                pending_move_idx = mi.to_i32
+                pending_move_delta = 1
+              elsif card_hov
+                pending_select_idx = mi.to_i32
+              end
+            end
+          end
+          mi += 1
+        end
+
+        if shown_count == 0
+          sp.space(36)
+          empty_r = sp.allocate(0, 88)
+          canvas.canvas_fill_rounded_rect(&sp.canvas, empty_r, 10, color.color_from_hex(0x111A2C), 1, sp.theme.panel_border)
+          msg = "No Sonic Adventure 2 mods found in this directory."
+          sub = "Click '+ Install .zip' to add a mod archive safely."
+          if q_lower.len > 0 or st.filter_mode != filter_all
+            msg = "No mods match your current search or filter."
+            sub = "Clear the search box or switch back to 'All'."
+          end
+          mw = canvas.canvas_measure_text_px(&sp.canvas, msg, 14, true)
+          sw = canvas.canvas_measure_text_px(&sp.canvas, sub, 12, false)
+          canvas.canvas_draw_text_px(&sp.canvas, empty_r.x + (empty_r.w - mw) / 2, empty_r.y + 24, msg, 14, true, sp.theme.text)
+          canvas.canvas_draw_text_px(&sp.canvas, empty_r.x + (empty_r.w - sw) / 2, empty_r.y + 48, sub, 12, false, sp.theme.text_muted)
+        end
+      end
+    end
+
+    # Right panel: inspector & Steam launch options
+    row.panel_w("Inspector & Launch", right_w, body_h) do |rp|
+      if st.mod_list.len > 0 and st.selected_idx >= 0 and st.selected_idx.to_usize < st.mod_list.len
+        sel = st.mod_list[st.selected_idx.to_usize]
+        sel_conf = mod_has_conflict(sel.folder, st.conflicts)
+        rp.hstack(26, 8) do |br|
+          if sel.enabled
+            br.pill_tag("ENABLED  ##{sel.order}", color.rgba(37, 99, 235, 50), color.color_from_hex(0x93C5FD))
+          else
+            br.pill_tag("DISABLED", color.rgba(148, 163, 184, 30), rp.theme.text_muted)
+          end
+          if sel_conf
+            br.pill_tag("CONFLICT", color.rgba(239, 68, 68, 46), color.color_from_hex(0xFCA5A5))
+          end
+          if sel.dll_file.len > 0
+            br.pill_tag("DLL HOOK", color.rgba(250, 204, 21, 34), samm_gold())
+          end
+        end
+
+        rp.heading(truncate_text(sel.name, 30))
+        if sel.description.len > 0
+          dlines = wrap_lines(sel.description, 56, 2)
+          di: Usize = 0
+          while di < dlines.len
+            rp.muted_label(dlines[di])
+            di += 1
+          end
+        else
+          rp.muted_label("No description provided in mod.ini.")
+        end
+
+        auth_lbl = "-"
+        if sel.author.len > 0
+          auth_lbl = truncate_text(sel.author, 22)
+        end
+        ver_lbl = "-"
+        if sel.version.len > 0
+          ver_lbl = truncate_text(sel.version, 18)
+        end
+        cat_lbl = "-"
+        if sel.category.len > 0
+          cat_lbl = truncate_text(sel.category, 18)
+        end
+        dll_lbl = "None"
+        dll_col = rp.theme.text_muted
+        if sel.dll_file.len > 0
+          dll_lbl = truncate_text(sel.dll_file, 20)
+          dll_col = samm_gold()
+        end
+        ini_lbl = "Present"
+        if !sel.has_ini
+          ini_lbl = "Missing"
+        end
+
+        # Compact 2x3 metadata grid so Conflicts and Steam Launch always fit cleanly
+        meta_r = rp.allocate(0, 78)
+        canvas.canvas_fill_rounded_rect(&rp.canvas, meta_r, 8, color.color_from_hex(0x0F172A), 1, rp.theme.panel_border)
+        half_w = meta_r.w / 2
+        lx = meta_r.x + 12
+        rx = meta_r.x + half_w + 10
+        canvas.canvas_draw_text_px(&rp.canvas, lx, meta_r.y + 8, "FOLDER", 10, true, rp.theme.text_muted)
+        canvas.canvas_draw_text_px(&rp.canvas, lx, meta_r.y + 21, truncate_text(sel.folder, 22), 12, true, rp.theme.text)
+        canvas.canvas_draw_text_px(&rp.canvas, rx, meta_r.y + 8, "AUTHOR", 10, true, rp.theme.text_muted)
+        canvas.canvas_draw_text_px(&rp.canvas, rx, meta_r.y + 21, auth_lbl, 12, false, rp.theme.text)
+        canvas.canvas_draw_text_px(&rp.canvas, lx, meta_r.y + 42, "VERSION / CAT", 10, true, rp.theme.text_muted)
+        canvas.canvas_draw_text_px(&rp.canvas, lx, meta_r.y + 55, "#{ver_lbl} · #{cat_lbl}", 12, false, rp.theme.text)
+        canvas.canvas_draw_text_px(&rp.canvas, rx, meta_r.y + 42, "DLL / MOD.INI", 10, true, rp.theme.text_muted)
+        canvas.canvas_draw_text_px(&rp.canvas, rx, meta_r.y + 55, "#{dll_lbl} · #{ini_lbl}", 12, true, dll_col)
+
+        rp.space(2)
+        tog_act = "Enable"
+        if sel.enabled
+          tog_act = "Disable"
+        end
+        rp.hstack(34, 8) do |ar|
+          if ar.accent_button(tog_act)
+            pending_toggle_idx = st.selected_idx
+            pending_toggle_val = !sel.enabled
+          end
+          if ar.button("Top")
+            pending_move_idx = st.selected_idx
+            pending_move_delta = -999
+          end
+          if ar.button("Up")
+            pending_move_idx = st.selected_idx
+            pending_move_delta = -1
+          end
+          if ar.button("Down")
+            pending_move_idx = st.selected_idx
+            pending_move_delta = 1
+          end
+        end
+      else
+        rp.muted_label("Select a mod card to inspect details and load order.")
+      end
+
+      rp.separator()
+      rp.subheading("Conflicts")
+      if st.conflicts.len == 0
+        rp.pill_tag("No conflicts detected", color.rgba(34, 197, 94, 30), color.color_from_hex(0x86EFAC))
+      else
+        shown: Usize = 0
+        ci: Usize = 0
+        while ci < st.conflicts.len and shown < gui_max_conflicts_shown
+          c = st.conflicts[ci]
+          cr = rp.allocate(0, 32)
+          canvas.canvas_fill_rounded_rect(&rp.canvas, cr, 6, color.rgba(239, 68, 68, 28), 1, color.rgba(239, 68, 68, 110))
+          canvas.canvas_draw_text_px(&rp.canvas, cr.x + 10, cr.y + 8, truncate_text("#{c.mod_a} <-> #{c.mod_b}: #{c.reason}", 64), 11, false, color.color_from_hex(0xFECACA))
+          shown += 1
+          ci += 1
+        end
+        if st.conflicts.len > gui_max_conflicts_shown
+          rp.muted_label("... and #{st.conflicts.len - gui_max_conflicts_shown} more")
+        end
+      end
+
+      rp.separator()
+      rp.subheading("Steam Launch Options")
+      opt_r = rp.allocate(0, 34)
+      canvas.canvas_fill_rounded_rect(&rp.canvas, opt_r, 6, rp.theme.input_bg, 1, rp.theme.panel_border)
+      canvas.canvas_draw_text_px(&rp.canvas, opt_r.x + 10, opt_r.y + 10, truncate_text("WINEDLLOVERRIDES=\"DATA_DLL=n,b\" %command%", 48), 11, true, samm_gold())
+      rp.space(4)
+      rp.hstack(34, 8) do |lr|
+        if lr.button("Copy Option")
+          pending_copy = true
+        end
+        if lr.accent_button("Launch via Steam")
+          pending_launch = true
+        end
+      end
+    end
+  end
+
+  if st.toast_msg.len > 0
+    if u.toast(st.toast_msg, st.toast_kind)
+      pending_dismiss_toast = true
+    end
+  else
+    u.muted_label(truncate_text(st.status_line, 128))
+  end
+
+  # In-app Install .zip modal
+  if st.install_modal_open
+    still_open = u.modal("samm_install_modal", "Install SA2 Mod Archive (.zip)", st.install_modal_open, fn() -> Void do
+      u.muted_label("Extracts safely into your SA2 mods folder (rejects path traversal and symlinks).")
+      st.install_zip_path = u.text_input("Archive path", st.install_zip_path)
+      u.space(6)
+      u.hstack(34, 8) do |mb|
+        if mb.button("Browse...")
+          pending_browse_zip = true
+        end
+        if mb.accent_button("Install Archive")
+          pending_do_install = true
+        end
+        if mb.button("Cancel")
+          st.install_modal_open = false
+        end
+      end
+    end)
+    if !still_open
+      st.install_modal_open = false
+    end
+  end
+
+  changed = false
+  if pending_dismiss_toast
+    st.toast_msg = ""
+    changed = true
+  end
+  if pending_open_install
+    st.install_modal_open = true
+    changed = true
+  end
+  if pending_browse_zip
+    picked = try_pick_zip_dialog()
+    if picked.len > 0
+      st.install_zip_path = picked
+    else
+      st.set_toast("No file picker found or selection cancelled; paste the .zip path above.", ui.ToastKind.info)
+    end
+    changed = true
+  end
+  if pending_do_install
+    st.do_install_zip(st.install_zip_path)
+    changed = true
+  end
+  if pending_select_idx >= 0
+    st.selected_idx = pending_select_idx
+    changed = true
+  end
+  if pending_toggle_idx >= 0
+    st.toggle_mod(pending_toggle_idx, pending_toggle_val)
+    changed = true
+  end
+  if pending_move_idx >= 0
+    st.move_mod_idx(pending_move_idx, pending_move_delta)
+    changed = true
+  end
+  if pending_sync
+    st.do_sync_ini()
+    changed = true
+  end
+  if pending_refresh
+    st.games = steam.discover_games()
+    st.reload_game()
+    st.set_toast("Rescanned Steam library and SA2 mods.", ui.ToastKind.info)
+    changed = true
+  end
+  if pending_copy
+    u.set_clipboard("WINEDLLOVERRIDES=\"DATA_DLL=n,b\" %command%")
+    st.set_toast("Copied Steam Launch Options to clipboard.", ui.ToastKind.success)
+    changed = true
+  end
+  if pending_launch
+    lres = steam.launch_via_steam(gui_game_id)
+    match lres
+    when .ok(uri)
+      st.set_toast("Handed off Sonic Adventure 2 to Steam (#{uri}).", ui.ToastKind.success)
+    when .err(e)
+      st.set_toast("Launch failed: #{e}", ui.ToastKind.error)
+    end
+    changed = true
+  end
+  if changed
+    frame.request_redraw()
   end
 end
 
@@ -190,187 +1065,12 @@ def run_gui() -> I32
     return 1
   end
 
-  st = GuiState.new()
-  cfg = app.app_config_default("samm-linux").with_size(gui_default_width, gui_default_height).with_theme_name("slate")
-
-  tab_labels = Array[String].new()
-  tab_labels.push("SA2 (213610)")
+  st = GuiState.new(false)
+  cfg = app.app_config_default("SAMM Linux — Sonic Adventure 2").with_size(gui_default_width, gui_default_height).with_theme(samm_theme())
+  cfg.style = samm_style()
 
   on_frame = fn(u: Ptr[ui.Ui], frame: Ptr[app.AppFrame]) -> Void do
-    pending_tab = st.active_game_idx
-    pending_toggle_idx: I32 = -1
-    pending_toggle_val = false
-    pending_select_idx: I32 = -1
-    pending_move_delta: I32 = 0
-    pending_refresh = false
-    pending_launch = false
-
-    conflict_lbl = "0 conflicts"
-    conflict_tint = u.theme.success
-    if st.conflicts.len > 0
-      conflict_lbl = "#{st.conflicts.len} conflict(s)"
-      conflict_tint = u.theme.danger
-    end
-
-    u.header_bar("samm-linux", "Unofficial Linux mod manager for Sonic Adventure 2") do |bar|
-      bar.push_right(260)
-      bar.badge(conflict_lbl, conflict_tint)
-      bar.badge(frame.backend_name, u.theme.accent)
-    end
-
-    pending_tab = u.tabs(tab_labels, st.active_game_idx)
-
-    avail_w = u.available_width()
-    col_gap: I32 = 12
-    left_w = (avail_w * 60) / 100
-    right_w = avail_w - col_gap - left_w
-    body_h = u.canvas.height - 156
-    if body_h < 380
-      body_h = 380
-    end
-
-    u.columns(body_h, col_gap) do |row|
-      row.panel_w("Installed Mods", left_w, body_h) do |lp|
-        if st.current_mods_dir.len > 0
-          lp.muted_label("Folder: #{truncate_text(st.current_mods_dir, 64)}")
-        else
-          lp.muted_label("No install detected. Use CLI: samm-linux list --mods-dir <path>")
-        end
-
-        scroll_h = body_h - 80
-        if scroll_h < 240
-          scroll_h = 240
-        end
-        lp.scroll_area("samm_mods_list", 0, scroll_h) do |sp|
-          if st.mod_list.len == 0
-            sp.muted_label("No mod folders found for this game.")
-          else
-            mi: Usize = 0
-            while mi < st.mod_list.len
-              m = st.mod_list[mi]
-              ord_tag = "--"
-              if m.enabled
-                ord_tag = "##{m.order}"
-              end
-              row_label = "#{ord_tag}  #{truncate_text(m.name, 30)}"
-              sp.hstack(32, 6) do |mr|
-                next_on = mr.checkbox(row_label, m.enabled)
-                if next_on != m.enabled
-                  pending_toggle_idx = mi.to_i32
-                  pending_toggle_val = next_on
-                end
-                sel_lbl = "View"
-                if mi.to_i32 == st.selected_idx
-                  sel_lbl = "Selected"
-                end
-                if mr.compact_button(sel_lbl)
-                  pending_select_idx = mi.to_i32
-                end
-              end
-              mi += 1
-            end
-          end
-        end
-      end
-
-      row.panel_w("Details & Load Order", right_w, body_h) do |rp|
-        if st.mod_list.len > 0 and st.selected_idx >= 0 and st.selected_idx.to_usize < st.mod_list.len
-          sel = st.mod_list[st.selected_idx.to_usize]
-          rp.subheading(truncate_text(sel.name, 28))
-          rp.kv_row("Folder", truncate_text(sel.folder, 24), u.theme.text)
-          rp.kv_row("Author", truncate_text(sel.author, 24), u.theme.text_muted)
-          rp.kv_row("Version", truncate_text(sel.version, 20), u.theme.text_muted)
-          rp.kv_row("Category", truncate_text(sel.category, 20), u.theme.text_muted)
-          if sel.dll_file.len > 0
-            rp.kv_row("DLL", truncate_text(sel.dll_file, 22), u.theme.warning)
-          end
-          if sel.description.len > 0
-            rp.muted_label(truncate_text(sel.description, 44))
-          end
-        else
-          rp.muted_label("Select a mod to inspect metadata.")
-        end
-
-        rp.space(4)
-        rp.hstack(34, 8) do |ar|
-          if ar.button("Move Up")
-            pending_move_delta = -1
-          end
-          if ar.button("Move Down")
-            pending_move_delta = 1
-          end
-          if ar.accent_button("Refresh")
-            pending_refresh = true
-          end
-        end
-
-        rp.separator()
-        rp.subheading("Conflicts")
-        if st.conflicts.len == 0
-          rp.muted_label("No conflicts detected.")
-        else
-          shown: Usize = 0
-          ci: Usize = 0
-          while ci < st.conflicts.len and shown < gui_max_conflicts_shown
-            c = st.conflicts[ci]
-            rp.muted_label(truncate_text("#{c.mod_a} <-> #{c.mod_b}: #{c.reason}", 44))
-            shown += 1
-            ci += 1
-          end
-          if st.conflicts.len > gui_max_conflicts_shown
-            rp.muted_label("... and #{st.conflicts.len - gui_max_conflicts_shown} more")
-          end
-        end
-
-        rp.separator()
-        rp.subheading("Steam Launch Options")
-        rp.muted_label("Read-only hint (copy into Steam):")
-        rp.label(truncate_text(st.launch_hint, 42))
-        rp.space(4)
-        if rp.accent_button("Launch via Steam")
-          pending_launch = true
-        end
-      end
-    end
-
-    u.muted_label(truncate_text(st.status_line, 110))
-
-    changed = false
-    if pending_tab != st.active_game_idx
-      st.active_game_idx = pending_tab
-      st.reload_game()
-      changed = true
-    end
-    if pending_select_idx >= 0
-      st.selected_idx = pending_select_idx
-      changed = true
-    end
-    if pending_toggle_idx >= 0
-      st.toggle_mod(pending_toggle_idx, pending_toggle_val)
-      changed = true
-    end
-    if pending_move_delta != 0
-      st.move_selected(pending_move_delta)
-      changed = true
-    end
-    if pending_refresh
-      st.games = steam.discover_games()
-      st.reload_game()
-      changed = true
-    end
-    if pending_launch
-      lres = steam.launch_via_steam(st.active_game_id())
-      match lres
-      when .ok(uri)
-        st.status_line = "Handed off to Steam (#{uri})."
-      when .err(e)
-        st.status_line = "Launch failed: #{e}"
-      end
-      changed = true
-    end
-    if changed
-      frame.request_redraw()
-    end
+    render_frame(u, frame, st)
   end
 
   rc = app.app_run(cfg, on_frame)
@@ -378,4 +1078,32 @@ def run_gui() -> I32
     print_headless_fallback()
   end
   rc
+end
+
+def render_preview_ppm(ppm_path: String) -> Bool
+  st = GuiState.new(true)
+  st.current_mods_dir = "/SteamLibrary/steamapps/common/Sonic Adventure 2/mods"
+  st.current_loader_ini = "/SteamLibrary/steamapps/common/Sonic Adventure 2/mods/SA2ModLoader.ini"
+  st.loader_ini_status = "Pending"
+  st.active_order.push("sa2-render-fix")
+  st.active_order.push("chao-world-ext")
+  st.active_order.push("hd-gui-overhaul")
+
+  st.mod_list.push(mods.ModInfo.new("sa2-render-fix", "SA2 Render Fix", "Community", "1.4.2", "Improves lighting, shadows, transparency sorting, and widescreen scaling across stages and cutscenes.", "Fixes", "RenderFix.dll", true, 0, true))
+  st.mod_list.push(mods.ModInfo.new("chao-world-ext", "Chao World Extended", "Community", "9.5.1", "Expands Chao Garden breeding, black market rotation, and garden quality-of-life tweaks.", "Gameplay", "CWE.dll", true, 1, true))
+  st.mod_list.push(mods.ModInfo.new("hd-gui-overhaul", "HD HUD & Fonts", "Modder", "2.0.0", "Crisp vector-redrawn menus, icons, and stage title cards for 1080p and 4K monitors.", "Visual", "RenderFix.dll", true, 2, true))
+  st.mod_list.push(mods.ModInfo.new("stage-select-qol", "Fast Stage Transitions", "Modder", "0.9.3", "Skips extra logo fadeouts and speeds up returning to stage select.", "Tweaks", "", false, -1, true))
+  st.mod_list.push(mods.ModInfo.new("alt-soundtrack", "Classic Soundtrack Pack", "Modder", "1.2.0", "Optional alternate music arrangements for City Escape, Green Forest, and Final Rush.", "Audio", "", false, -1, true))
+  st.conflicts.push(mods.ModConflict.new("sa2-render-fix", "hd-gui-overhaul", "duplicate DLL file: RenderFix.dll"))
+  st.selected_idx = 0
+  st.toast_msg = "Enabled 'hd-gui-overhaul' (click Sync INI to apply to SA2ModLoader.ini)."
+  st.toast_kind = ui.ToastKind.info
+  st.status_line = "Loaded 5 mod(s) for Sonic Adventure 2 (1 conflict(s))."
+
+  cfg = app.app_config_default("SAMM Linux — Sonic Adventure 2").with_size(gui_default_width, gui_default_height).with_theme(samm_theme()).with_max_frames(1)
+  cfg.style = samm_style()
+  res = app.app_render_headless_ppm(cfg, ppm_path, fn(u: Ptr[ui.Ui], frame: Ptr[app.AppFrame]) -> Void do
+    render_frame(u, frame, st)
+  end)
+  res.ok
 end

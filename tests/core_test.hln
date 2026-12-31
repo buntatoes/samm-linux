@@ -240,3 +240,42 @@ def test_steam_launch_uri_allowlist() -> Void
   test.assert(result.is_err(steam.steam_launch_uri("other")), "unknown game rejected")
   test.assert(result.is_err(steam.steam_launch_uri("213610; id")), "injection string rejected")
 end
+
+def test_sync_loader_ini_preserves_other_sections() -> Void
+  tmp = make_temp_root("sync_loader")
+  ini_path = path.join(tmp, "SA2ModLoader.ini")
+  seed = "[General]\nDebugConsole=False\nScreenWidth=1920\n[Mods]\n0=OldMod\n1=StaleMod\nCustomFlag=1\n"
+  _ = fs.write_file(ini_path, seed)
+
+  order = ["RenderFix", "ChaoExtended"]
+  test.assert(!mods.loader_ini_matches(ini_path, order), "mismatch detected before sync")
+
+  sres = mods.sync_loader_ini(ini_path, order)
+  test.assert(result.is_ok(sres), "sync_loader_ini ok")
+  test.assert(mods.loader_ini_matches(ini_path, order), "matches immediately after sync")
+
+  doc_res = ini.read_ini_file(ini_path)
+  test.assert(result.is_ok(doc_res), "read back synced loader ini")
+  match doc_res
+  when .ok(doc)
+    test.assert_eq_str(ini.get_val(doc, "General", "ScreenWidth") ?? "", "1920", "preserved General section")
+    test.assert_eq_str(ini.get_val(doc, "Mods", "CustomFlag") ?? "", "1", "preserved non-numeric Mods key")
+    test.assert_eq_str(ini.get_val(doc, "Mods", "0") ?? "", "RenderFix", "updated slot 0")
+    test.assert_eq_str(ini.get_val(doc, "Mods", "1") ?? "", "ChaoExtended", "updated slot 1")
+  when .err(_)
+    test.fail("expected ok synced doc")
+  end
+
+  one = ["RenderFix"]
+  _ = mods.sync_loader_ini(ini_path, one)
+  test.assert(mods.loader_ini_matches(ini_path, one), "matches after shrinking list")
+  doc_res2 = ini.read_ini_file(ini_path)
+  match doc_res2
+  when .ok(doc2)
+    test.assert(ini.get_val(doc2, "Mods", "1") == nil, "stale numeric slot cleared")
+  when .err(_)
+    test.fail("expected ok doc2")
+  end
+
+  _ = fs.remove_all(tmp)
+end

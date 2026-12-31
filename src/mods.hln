@@ -383,3 +383,120 @@ def load_profile(game_id: String, name: String) -> Result[ModProfile, String]
 
   Result[ModProfile, String].ok(ModProfile.new(pname, pgid, active))
 end
+
+priv def is_digits_only(s: String) -> Bool
+  if s.len == 0
+    return false
+  end
+  i: Usize = 0
+  while i < s.len
+    if s[i] < '0' or s[i] > '9'
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+def read_loader_ini_mods(loader_ini_path: String) -> Result[Array[String], String]
+  doc = ini.read_ini_file(loader_ini_path)?
+  out = Array[String].new()
+  si: Usize = 0
+  while si < doc.sections.len
+    if str.equal_fold(doc.sections[si].name, "Mods")
+      entries = doc.sections[si].entries
+      ei: Usize = 0
+      while ei < entries.len
+        e = entries[ei]
+        if is_digits_only(e.key) and e.val.len > 0
+          out.push(e.val)
+        end
+        ei += 1
+      end
+      break
+    end
+    si += 1
+  end
+  Result[Array[String], String].ok(out)
+end
+
+def loader_ini_matches(loader_ini_path: String, active_mods: Array[String]) -> Bool
+  if loader_ini_path.len == 0 or !fs.is_file(loader_ini_path)
+    return false
+  end
+  res = read_loader_ini_mods(loader_ini_path)
+  match res
+  when .err(_)
+    return false
+  when .ok(existing)
+    if existing.len != active_mods.len
+      return false
+    end
+    i: Usize = 0
+    while i < existing.len
+      if !str.equal_fold(existing[i], active_mods[i])
+        return false
+      end
+      i += 1
+    end
+    return true
+  end
+end
+
+def sync_loader_ini(loader_ini_path: String, active_mods: Array[String]) -> Result[Bool, String]
+  if loader_ini_path.len == 0
+    return Result[Bool, String].err("no SA2ModLoader.ini path available")
+  end
+  doc = ini.IniDoc.new()
+  if fs.is_file(loader_ini_path)
+    existing_res = ini.read_ini_file(loader_ini_path)
+    match existing_res
+    when .ok(loaded)
+      doc = loaded
+    when .err(e)
+      return Result[Bool, String].err(e)
+    end
+  end
+
+  # Remove stale numeric entries in [Mods] while preserving all other sections and keys
+  found_mods = false
+  si: Usize = 0
+  while si < doc.sections.len
+    if str.equal_fold(doc.sections[si].name, "Mods")
+      found_mods = true
+      kept = Array[ini.IniEntry].new()
+      ei: Usize = 0
+      while ei < doc.sections[si].entries.len
+        e = doc.sections[si].entries[ei]
+        if !is_digits_only(e.key)
+          kept.push(e)
+        end
+        ei += 1
+      end
+      i: Usize = 0
+      while i < active_mods.len
+        kept.push(ini.IniEntry.new("#{i}", active_mods[i]))
+        i += 1
+      end
+      doc.sections[si] = ini.IniSection.new(doc.sections[si].name, kept)
+      break
+    end
+    si += 1
+  end
+
+  if !found_mods
+    entries = Array[ini.IniEntry].new()
+    i: Usize = 0
+    while i < active_mods.len
+      entries.push(ini.IniEntry.new("#{i}", active_mods[i]))
+      i += 1
+    end
+    doc.sections.push(ini.IniSection.new("Mods", entries))
+  end
+
+  parent = path.dirname(loader_ini_path)
+  if parent.len > 0 and !fs.mkdir_all(parent)
+    return Result[Bool, String].err("failed to create loader INI directory: #{parent}")
+  end
+  ini.write_ini_file(loader_ini_path, doc)
+end
