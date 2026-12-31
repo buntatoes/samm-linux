@@ -336,7 +336,16 @@ def sync_loader_profile_json(game_id: String, mods_dir: String, active_order: Ar
     end
   end
 
-  out_obj = default_profile_object(game_id, active_order)
+  filtered = Array[String].new()
+  oi: Usize = 0
+  while oi < active_order.len
+    if active_order[oi].len > 0 and active_order[oi][0] != '.'
+      filtered.push(active_order[oi])
+    end
+    oi += 1
+  end
+
+  out_obj = default_profile_object(game_id, filtered)
   if fs.is_file(active_json_path)
     raw_prof = fs.read_file(active_json_path)
     if raw_prof == nil
@@ -352,8 +361,8 @@ def sync_loader_profile_json(game_id: String, mods_dir: String, active_order: Ar
     replaced = false
     em_arr = Array[json.JsonValue].new()
     ei: Usize = 0
-    while ei < active_order.len
-      em_arr.push(json.j_str(active_order[ei]))
+    while ei < filtered.len
+      em_arr.push(json.j_str(filtered[ei]))
       ei += 1
     end
     fi: Usize = 0

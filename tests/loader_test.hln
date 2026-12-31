@@ -11,6 +11,7 @@ import "std/process" as process
 import "std/result" as res
 import "std/test" as t
 import "loader" as loader
+import "mods" as mods
 import "steam" as steam
 
 priv def make_tmp_dir(tag: String) -> String
@@ -192,6 +193,37 @@ def test_install_upgrade_and_uninstall_loader_archive() -> Void
 
   st3 = loader.inspect_loader("sa2", game_dir, mods_dir, Array[String].new())
   t.assert(!st3.installed and !st3.partial, "inspect reports clean uninstalled state")
+
+  # Hidden directories like .modloader must never appear as mods or enter synced configs.
+  _ = fs.mkdir_all(path.join(mods_dir, ".modloader"))
+  _ = fs.mkdir_all(path.join(mods_dir, "RealMod"))
+  _ = fs.write_file(path.join(mods_dir, "RealMod/mod.ini"), "Name=Real Mod\nVersion=1.0\n")
+  dirty = Array[String].new()
+  dirty.push(".modloader")
+  dirty.push("RealMod")
+  scanned = mods.scan_mods(mods_dir, dirty)
+  t.assert_eq(scanned.len, 1.to_usize, "scan_mods ignores hidden .modloader dir")
+  t.assert_eq_str(scanned[0].folder, "RealMod", "scan_mods keeps RealMod")
+
+  _ = loader.sync_loader_profile_json("sa2", mods_dir, dirty)
+  em_clean = loader.read_profile_enabled_mods(path.join(mods_dir, ".modloader/profiles/Default.json"))
+  match em_clean
+  when .ok(list)
+    t.assert_eq(list.len, 1.to_usize, "profile JSON strips .modloader")
+    t.assert_eq_str(list[0], "RealMod", "profile JSON keeps RealMod")
+  when .err(e)
+    t.fail("failed reading cleaned Default.json: #{e}")
+  end
+  ini_path = path.join(mods_dir, "SA2ModLoader.ini")
+  _ = mods.sync_loader_ini(ini_path, dirty)
+  ini_clean = mods.read_loader_ini_mods(ini_path)
+  match ini_clean
+  when .ok(ilist)
+    t.assert_eq(ilist.len, 1.to_usize, "legacy INI strips .modloader")
+    t.assert_eq_str(ilist[0], "RealMod", "legacy INI keeps RealMod")
+  when .err(e)
+    t.fail("failed reading cleaned SA2ModLoader.ini: #{e}")
+  end
 
   _ = fs.remove_all(root)
 end

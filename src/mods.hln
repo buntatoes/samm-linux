@@ -149,7 +149,7 @@ def scan_mods(mods_dir: String, active_order: Array[String]) -> Array[ModInfo]
     i: Usize = 0
     while i < entries.len
       e = entries[i]
-      if e.name != "." and e.name != ".."
+      if e.name.len > 0 and e.name[0] != '.'
         full = path.join(mods_dir, e.name)
         if e.kind == fs.DirEntryKind.dir or fs.is_dir(full)
           ini_path = find_mod_ini_path(full)
@@ -355,7 +355,7 @@ def load_profile(game_id: String, name: String) -> Result[ModProfile, String]
       i: I64 = 0
       while i < c_opt
         m = ini.get_val(doc, "Mods", "#{i}")
-        if m != nil and m.len > 0
+        if m != nil and m.len > 0 and m[0] != '.'
           active.push(m)
         end
         i += 1
@@ -370,7 +370,7 @@ def load_profile(game_id: String, name: String) -> Result[ModProfile, String]
         entries = doc.sections[si].entries
         ei: Usize = 0
         while ei < entries.len
-          if entries[ei].val.len > 0
+          if entries[ei].val.len > 0 and entries[ei].val[0] != '.'
             active.push(entries[ei].val)
           end
           ei += 1
@@ -458,6 +458,15 @@ def sync_loader_ini(loader_ini_path: String, active_mods: Array[String]) -> Resu
     end
   end
 
+  filtered = Array[String].new()
+  fi: Usize = 0
+  while fi < active_mods.len
+    if active_mods[fi].len > 0 and active_mods[fi][0] != '.'
+      filtered.push(active_mods[fi])
+    end
+    fi += 1
+  end
+
   # Remove stale numeric entries in [Mods] while preserving all other sections and keys
   found_mods = false
   si: Usize = 0
@@ -474,8 +483,8 @@ def sync_loader_ini(loader_ini_path: String, active_mods: Array[String]) -> Resu
         ei += 1
       end
       i: Usize = 0
-      while i < active_mods.len
-        kept.push(ini.IniEntry.new("#{i}", active_mods[i]))
+      while i < filtered.len
+        kept.push(ini.IniEntry.new("#{i}", filtered[i]))
         i += 1
       end
       doc.sections[si] = ini.IniSection.new(doc.sections[si].name, kept)
@@ -487,8 +496,8 @@ def sync_loader_ini(loader_ini_path: String, active_mods: Array[String]) -> Resu
   if !found_mods
     entries = Array[ini.IniEntry].new()
     i: Usize = 0
-    while i < active_mods.len
-      entries.push(ini.IniEntry.new("#{i}", active_mods[i]))
+    while i < filtered.len
+      entries.push(ini.IniEntry.new("#{i}", filtered[i]))
       i += 1
     end
     doc.sections.push(ini.IniSection.new("Mods", entries))
