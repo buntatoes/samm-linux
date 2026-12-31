@@ -68,10 +68,7 @@ class GuiState
   end
 
   def active_game_id() -> String
-    if @active_game_idx == 1
-      return "sa2"
-    end
-    "sadx"
+    "sa2"
   end
 
   def find_active_game() -> steam.GameInstall?
@@ -105,14 +102,10 @@ class GuiState
       @status_line = "Loaded #{@mod_list.len} mod(s) for #{g.name} (#{@conflicts.len} conflict(s))."
     else
       @current_mods_dir = ""
-      if gid == "sa2"
-        @launch_hint = "WINEDLLOVERRIDES=\"DATA_DLL=n,b\" %command%"
-      else
-        @launch_hint = "WINEDLLOVERRIDES=\"d3d8=n,b\" %command%"
-      end
+      @launch_hint = "WINEDLLOVERRIDES=\"DATA_DLL=n,b\" %command%"
       @mod_list = Array[mods.ModInfo].new()
       @conflicts = Array[mods.ModConflict].new()
-      @status_line = "No Steam/Proton install discovered for #{gid}."
+      @status_line = "No Steam/Proton install discovered for Sonic Adventure 2 (213610)."
     end
 
     if @mod_list.len == 0
@@ -201,7 +194,6 @@ def run_gui() -> I32
   cfg = app.app_config_default("samm-linux").with_size(gui_default_width, gui_default_height).with_theme_name("slate")
 
   tab_labels = Array[String].new()
-  tab_labels.push("SADX (71250)")
   tab_labels.push("SA2 (213610)")
 
   on_frame = fn(u: Ptr[ui.Ui], frame: Ptr[app.AppFrame]) -> Void do
@@ -220,7 +212,7 @@ def run_gui() -> I32
       conflict_tint = u.theme.danger
     end
 
-    u.header_bar("samm-linux", "Unofficial Linux mod manager for SADX & SA2") do |bar|
+    u.header_bar("samm-linux", "Unofficial Linux mod manager for Sonic Adventure 2") do |bar|
       bar.push_right(260)
       bar.badge(conflict_lbl, conflict_tint)
       bar.badge(frame.backend_name, u.theme.accent)

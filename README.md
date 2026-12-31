@@ -2,7 +2,7 @@
 
 ![License](https://img.shields.io/badge/License-MIT-yellow.svg)
 
-An unofficial, clean-room Linux mod manager written in **H** for **Sonic Adventure DX** (Steam App ID `71250`) and **Sonic Adventure 2** (Steam App ID `213610`).
+An unofficial, clean-room Linux mod manager written in **H** for **Sonic Adventure 2** (Steam App ID `213610`).
 
 samm-linux reads and writes standard `mod.ini` and `*ModLoader.ini` layouts directly on Linux, without requiring a Windows desktop runtime inside Proton just to enable, reorder, or organize mods.
 
@@ -14,6 +14,21 @@ samm-linux reads and writes standard `mod.ini` and `*ModLoader.ini` layouts dire
 - Discovers Steam library folders and Proton prefixes through standard XDG and `$HOME` paths without modifying Steam configuration files.
 - Keeps mod load-order management, conflict detection, and profile persistence deterministic and INI-compatible.
 - Prints Proton `WINEDLLOVERRIDES` guidance for the user to apply manually in Steam Launch Options.
+
+## Install
+
+With [Homebrew](https://brew.sh) (Linux):
+
+```sh
+brew tap buntatoes/tap
+brew install buntatoes/tap/samm-linux
+```
+
+With `curl` (Linux):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/buntatoes/samm-linux/main/scripts/install.sh | sh
+```
 
 ## Building & Testing
 

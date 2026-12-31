@@ -232,11 +232,8 @@ priv def resolve_mods_dir(install_dir: String) -> String
   lower
 end
 
-priv def resolve_loader_ini(mods_dir: String, game_id: String) -> String
-  filename = "SADXModLoader.ini"
-  if game_id == "sa2"
-    filename = "SA2ModLoader.ini"
-  end
+priv def resolve_loader_ini(mods_dir: String) -> String
+  filename = "SA2ModLoader.ini"
   found = find_child_ci(mods_dir, filename, false)
   if found != nil
     return found
@@ -274,7 +271,7 @@ priv def probe_game_in_library(lib_dir: String, id: String, app_id: String, fall
   end
   mods_dir = resolve_mods_dir(full_install)
   prefix_dir = path.join(lib_dir, "steamapps/compatdata/#{app_id}/pfx")
-  loader_ini = resolve_loader_ini(mods_dir, id)
+  loader_ini = resolve_loader_ini(mods_dir)
   GameInstall.new(id, app_id, name, full_install, mods_dir, prefix_dir, loader_ini)
 end
 
@@ -327,19 +324,11 @@ def discover_games() -> Array[GameInstall]
   li: Usize = 0
   while li < libraries.len
     lib_dir = libraries[li]
-    sadx = probe_game_in_library(lib_dir, "sadx", "71250", "Sonic Adventure DX")
-    if sadx != nil
-      sk = "sadx:#{canonical_key(sadx.install_dir)}"
-      if !has_str(seen_games, sk)
-        seen_games.push(sk)
-        games.push(sadx)
-      end
-    end
     sa2 = probe_game_in_library(lib_dir, "sa2", "213610", "Sonic Adventure 2")
     if sa2 != nil
-      sk2 = "sa2:#{canonical_key(sa2.install_dir)}"
-      if !has_str(seen_games, sk2)
-        seen_games.push(sk2)
+      sk = "sa2:#{canonical_key(sa2.install_dir)}"
+      if !has_str(seen_games, sk)
+        seen_games.push(sk)
         games.push(sa2)
       end
     end
@@ -349,9 +338,6 @@ def discover_games() -> Array[GameInstall]
 end
 
 def launch_option_hint(game: GameInstall) -> String
-  if game.id == "sadx"
-    return "WINEDLLOVERRIDES=\"d3d8=n,b\" %command%"
-  end
   if game.id == "sa2"
     return "WINEDLLOVERRIDES=\"DATA_DLL=n,b\" %command% (for SA2ModLoader placed in resource/gd_PC/DLL/; add manually in Steam Launch Options)"
   end
@@ -359,13 +345,10 @@ def launch_option_hint(game: GameInstall) -> String
 end
 
 def steam_launch_uri(game_id: String) -> Result[String, String]
-  if game_id == "sadx"
-    return Result[String, String].ok("steam://rungameid/71250")
-  end
   if game_id == "sa2"
     return Result[String, String].ok("steam://rungameid/213610")
   end
-  Result[String, String].err("unsupported game id '#{game_id}' (expected sadx or sa2)")
+  Result[String, String].err("unsupported game id '#{game_id}' (expected sa2)")
 end
 
 def launch_via_steam(game_id: String) -> Result[String, String]
