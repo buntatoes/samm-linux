@@ -4,6 +4,8 @@
 # Unit tests for safe archive path checks, format detection, and CLI dispatch.
 
 import "std/test" as t
+import "std/fs" as fs
+import "std/path" as path
 import "std/result" as res
 import "archive" as archive
 import "cli" as cli
@@ -90,4 +92,25 @@ def test_cli_help_version_and_errors() -> Void
   t.assert(cli.run_cli(make_args1("enable")) != 0, "enable without args fails")
   t.assert(cli.run_cli(make_args2("install", "demo.7z")) != 0, "install 7z returns non-zero")
   t.assert(cli.run_cli(make_args2("install", "demo.rar")) != 0, "install rar returns non-zero")
+end
+
+def test_install_mod_folder_copies_safely() -> Void
+  import_root = "/tmp/samm_folder_import_test"
+  _ = fs.remove_all(import_root)
+  src_mod = path.join(import_root, "CoolMod")
+  mods_dir = path.join(import_root, "sa2_mods")
+  _ = fs.mkdir_all(path.join(src_mod, "gd_PC"))
+  _ = fs.mkdir_all(mods_dir)
+  _ = fs.write_file(path.join(src_mod, "mod.ini"), "Name=Cool Mod\nAuthor=Tester\nVersion=1.0\n")
+  _ = fs.write_file(path.join(src_mod, "gd_PC/data.txt"), "hello")
+
+  r = archive.install_mod_folder(src_mod, mods_dir)
+  t.assert(res.is_ok(r), "install_mod_folder succeeds")
+  t.assert(fs.is_file(path.join(mods_dir, "CoolMod/mod.ini")), "mod.ini copied")
+  t.assert(fs.is_file(path.join(mods_dir, "CoolMod/gd_PC/data.txt")), "nested file copied")
+
+  r_self = archive.install_mod_folder(mods_dir, mods_dir)
+  t.assert(res.is_err(r_self), "refuses copying mods dir into itself")
+
+  _ = fs.remove_all(import_root)
 end

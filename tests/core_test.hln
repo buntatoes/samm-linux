@@ -95,7 +95,9 @@ def test_steam_vdf_and_candidates() -> Void
     _ = env.unset("HOME")
   end
 
+  sadx = steam.GameInstall.new("sadx", "71250", "Sonic Adventure DX", "/g/sadx", "/g/sadx/mods", "/p/71250", "/g/sadx/mods/SADXModLoader.ini")
   sa2 = steam.GameInstall.new("sa2", "213610", "Sonic Adventure 2", "/g/sa2", "/g/sa2/mods", "/p/213610", "/g/sa2/mods/SA2ModLoader.ini")
+  test.assert_eq_str(steam.launch_option_hint(sadx), "WINEDLLOVERRIDES=\"d3d8=n,b\" %command%", "sadx launch option hint")
   test.assert(steam.launch_option_hint(sa2).len > 0, "sa2 launch option hint non-empty")
   test.assert_eq_str(steam.launch_option_hint(sa2), "WINEDLLOVERRIDES=\"DATA_DLL=n,b\" %command% (for SA2ModLoader placed in resource/gd_PC/DLL/; add manually in Steam Launch Options)", "sa2 launch option hint")
 end
@@ -107,7 +109,9 @@ def test_steam_discover_games_fixture() -> Void
   steam_root = path.join(fake_xdg, "Steam")
   extra_lib = path.join(tmp, "extra_lib")
 
-  _ = fs.mkdir_all(path.join(steam_root, "steamapps"))
+  _ = fs.mkdir_all(path.join(steam_root, "steamapps/common/Sonic Adventure DX/Mods"))
+  _ = fs.write_file(path.join(steam_root, "steamapps/common/Sonic Adventure DX/Mods/SADXModLoader.ini"), "[Mods]\n")
+  _ = fs.write_file(path.join(steam_root, "steamapps/appmanifest_71250.acf"), "\"AppState\"\n{\n\t\"appid\" \"71250\"\n\t\"name\" \"Sonic Adventure DX\"\n\t\"installdir\" \"Sonic Adventure DX\"\n}\n")
   _ = fs.write_file(path.join(steam_root, "steamapps/libraryfolders.vdf"), "\"libraryfolders\"\n{\n\t\"0\" { \"path\" \"#{extra_lib}\" }\n}\n")
 
   _ = fs.mkdir_all(path.join(extra_lib, "steamapps/common/Sonic Adventure 2/mods"))
@@ -119,12 +123,17 @@ def test_steam_discover_games_fixture() -> Void
   _ = env.set("HOME", fake_home)
 
   games = steam.discover_games()
-  test.assert_eq(games.len, 1, "discovered sa2")
-  if games.len == 1
-    test.assert_eq_str(games[0].id, "sa2", "game id sa2")
-    test.assert_eq_str(games[0].mods_dir, path.join(extra_lib, "steamapps/common/Sonic Adventure 2/mods"), "resolved lowercase mods dir")
-    test.assert_eq_str(games[0].loader_ini, path.join(extra_lib, "steamapps/common/Sonic Adventure 2/mods/SA2ModLoader.ini"), "resolved SA2ModLoader.ini")
-    test.assert_eq_str(games[0].prefix_dir, path.join(extra_lib, "steamapps/compatdata/213610/pfx"), "resolved sa2 prefix")
+  test.assert_eq(games.len, 2, "discovered both sadx and sa2")
+  if games.len == 2
+    test.assert_eq_str(games[0].id, "sadx", "first game sadx")
+    test.assert_eq_str(games[0].mods_dir, path.join(steam_root, "steamapps/common/Sonic Adventure DX/Mods"), "resolved uppercase Mods dir")
+    test.assert_eq_str(games[0].loader_ini, path.join(steam_root, "steamapps/common/Sonic Adventure DX/Mods/SADXModLoader.ini"), "resolved SADXModLoader.ini")
+    test.assert_eq_str(games[0].prefix_dir, path.join(steam_root, "steamapps/compatdata/71250/pfx"), "resolved sadx prefix")
+
+    test.assert_eq_str(games[1].id, "sa2", "second game sa2")
+    test.assert_eq_str(games[1].mods_dir, path.join(extra_lib, "steamapps/common/Sonic Adventure 2/mods"), "resolved lowercase mods dir")
+    test.assert_eq_str(games[1].loader_ini, path.join(extra_lib, "steamapps/common/Sonic Adventure 2/mods/SA2ModLoader.ini"), "resolved SA2ModLoader.ini")
+    test.assert_eq_str(games[1].prefix_dir, path.join(extra_lib, "steamapps/compatdata/213610/pfx"), "resolved sa2 prefix")
   end
 
   if old_xdg != nil
@@ -226,7 +235,14 @@ def test_mods_scan_order_conflicts_and_profiles() -> Void
 end
 
 def test_steam_launch_uri_allowlist() -> Void
-  test.assert(result.is_err(steam.steam_launch_uri("sadx")), "sadx rejected")
+  u_sadx = steam.steam_launch_uri("sadx")
+  test.assert(result.is_ok(u_sadx), "sadx launch uri ok")
+  match u_sadx
+  when .ok(u)
+    test.assert_eq_str(u, "steam://rungameid/71250", "sadx uri matches 71250")
+  when .err(_)
+    test.fail("expected sadx uri")
+  end
 
   u_sa2 = steam.steam_launch_uri("sa2")
   test.assert(result.is_ok(u_sa2), "sa2 launch uri ok")
@@ -238,7 +254,7 @@ def test_steam_launch_uri_allowlist() -> Void
   end
 
   test.assert(result.is_err(steam.steam_launch_uri("other")), "unknown game rejected")
-  test.assert(result.is_err(steam.steam_launch_uri("213610; id")), "injection string rejected")
+  test.assert(result.is_err(steam.steam_launch_uri("71250; id")), "injection string rejected")
 end
 
 def test_sync_loader_ini_preserves_other_sections() -> Void

@@ -334,3 +334,131 @@ def install_zip_archive(zip_path: String, mods_dir: String) -> res.Result[String
 
   res.Result[String, String].ok(install_folder)
 end
+
+priv def copy_file_bounded(src_file: String, dst_file: String, buf: Slice[U8], total_so_far: U64) -> res.Result[U64, String]
+  in_f = fs.open_read(src_file)?
+  out_res = fs.open_create(dst_file)
+  match out_res
+  when .err(e)
+    in_f.close()
+    return res.Result[U64, String].err(e)
+  when .ok(out_f)
+    copied: U64 = 0
+    while true
+      r = in_f.read(buf)
+      match r
+      when .err(re)
+        out_f.close()
+        in_f.close()
+        _ = fs.remove(dst_file)
+        return res.Result[U64, String].err(re)
+      when .ok(n)
+        if n == 0
+          break
+        end
+        nu = n.to_u64
+        if copied > max_entry_bytes - nu or total_so_far + copied > max_total_bytes - nu
+          out_f.close()
+          in_f.close()
+          _ = fs.remove(dst_file)
+          return res.Result[U64, String].err("copied folder exceeded size limit")
+        end
+        w = out_f.write_all(buf.slice(0, n))
+        match w
+        when .err(we)
+          out_f.close()
+          in_f.close()
+          _ = fs.remove(dst_file)
+          return res.Result[U64, String].err(we)
+        when .ok(_)
+          copied += nu
+        end
+      end
+    end
+    out_f.close()
+    in_f.close()
+    return res.Result[U64, String].ok(copied)
+  end
+end
+
+priv def copy_dir_recursive(
+  src_dir: String,
+  dst_dir: String,
+  buf: Slice[U8],
+  entry_count: Ptr[Usize],
+  total_bytes: Ptr[U64]
+) -> res.Result[Bool, String]
+  if !fs.mkdir_all(dst_dir)
+    return res.Result[Bool, String].err("failed to create directory: #{dst_dir}")
+  end
+  entries = fs.list_dir(src_dir)?
+  i: Usize = 0
+  while i < entries.len
+    e = entries[i]
+    if e.name != "." and e.name != ".."
+      if !is_safe_rel_path(e.name)
+        return res.Result[Bool, String].err("unsafe entry name in folder: '#{e.name}'")
+      end
+      src_item = path.join(src_dir, e.name)
+      dst_item = path.join(dst_dir, e.name)
+      if fs.is_symlink(src_item)
+        return res.Result[Bool, String].err("refusing to copy symlink '#{e.name}'")
+      end
+      entry_count.* = entry_count.* + 1
+      if entry_count.* > max_zip_entries
+        return res.Result[Bool, String].err("folder exceeded maximum entry count")
+      end
+      if fs.is_dir(src_item)
+        _ = copy_dir_recursive(src_item, dst_item, buf, entry_count, total_bytes)?
+      else
+        if fs.is_symlink(dst_item)
+          return res.Result[Bool, String].err("refusing to overwrite symlink '#{e.name}'")
+        end
+        copied = copy_file_bounded(src_item, dst_item, buf, total_bytes.*)?
+        total_bytes.* = total_bytes.* + copied
+      end
+    end
+    i += 1
+  end
+  res.Result[Bool, String].ok(true)
+end
+
+def install_mod_folder(src_dir: String, mods_dir: String) -> res.Result[String, String]
+  if src_dir.len == 0 or !fs.is_dir(src_dir)
+    return res.Result[String, String].err("selected mod folder does not exist")
+  end
+  if mods_dir.len == 0
+    return res.Result[String, String].err("no SA2 mods directory configured")
+  end
+  if fs.is_symlink(src_dir)
+    return res.Result[String, String].err("refusing to import symlink folder")
+  end
+  if !fs.mkdir_all(mods_dir)
+    return res.Result[String, String].err("failed to create mods directory: #{mods_dir}")
+  end
+  src_real = fs.realpath(src_dir)?
+  mods_real = fs.realpath(mods_dir)?
+  if src_real == mods_real
+    return res.Result[String, String].err("cannot import the mods directory into itself")
+  end
+  folder_name = sanitize_folder_name(path.basename(src_real))
+  if folder_name.len == 0 or !is_safe_rel_path(folder_name)
+    return res.Result[String, String].err("could not derive a safe destination folder name")
+  end
+  dest_dir = path.join(mods_real, folder_name)
+  if dest_dir == src_real
+    return res.Result[String, String].err("folder is already inside the SA2 mods directory")
+  end
+  if str.starts_with(dest_dir, src_real + "/")
+    return res.Result[String, String].err("cannot copy a parent folder into itself")
+  end
+  if fs.is_symlink(dest_dir)
+    return res.Result[String, String].err("refusing to overwrite symlink inside mods directory")
+  end
+  buf = Heap.alloc_slice[U8](copy_buf_bytes)
+  defer Heap.free_slice(buf)
+  count: Usize = 0
+  total: U64 = 0
+  _ = copy_dir_recursive(src_real, dest_dir, buf, &count, &total)?
+  res.Result[String, String].ok(folder_name)
+end
