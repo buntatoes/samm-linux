@@ -4,6 +4,7 @@ Thank you for contributing to samm-linux.
 
 ## Rules & Scope
 
+- **Signed commits required:** All pull request commits must carry a GitHub-verified commit signature (SSH or GPG).
 - Keep code clean-room and written in **H**.
 - Do not submit game assets, proprietary DLLs, Steam SDK files, or trademarked logos.
 - Do not add `ptrace` attachment, external memory injection, in-process hooking, or code that edits Steam's own configuration files.
