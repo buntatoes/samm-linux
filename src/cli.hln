@@ -5,11 +5,14 @@
 # Pure-H CLI supporting game discovery, mod listing, profile load-order edits,
 # safe ZIP archive installation, read-only Steam launch option hints, and GUI launch.
 
+import "std/fs" as fs
+import "std/io" as io
 import "std/process" as process
 import "std/result" as res
 import "std/str" as str
 import "steam" as steam
 import "mods" as mods
+import "deps" as deps
 import "archive" as archive
 import "loader" as loader
 import "gui" as gui
@@ -28,7 +31,7 @@ priv def is_known_cmd(tok: String) -> Bool
     tok == "disable" or tok == "order" or tok == "install" or \
     tok == "launch-hint" or tok == "launch" or tok == "profile" or \
     tok == "status" or tok == "sync" or tok == "install-loader" or \
-    tok == "uninstall-loader" or tok == "gui"
+    tok == "uninstall-loader" or tok == "deps" or tok == "gui"
 end
 
 priv def print_usage() -> Void
@@ -51,6 +54,9 @@ priv def print_usage() -> Void
   puts("        [--profile <name>]")
   puts("  install <archive|folder> [--mods-dir <dir>] Import .zip/.7z/.rar archive or folder")
   puts("          [--game sadx|sa2]")
+  puts("  deps [--game sadx|sa2] [--mods-dir <dir>] Check mod dependencies (missing/disabled/order)")
+  puts("       [--profile <name>] [--fix-order]     Enable & reorder local dependencies")
+  puts("       [--download]                         Download missing deps after risk agreement")
   puts("  status [--game sadx|sa2]                  Show loader, profile JSON, and launch-option status")
   puts("  sync [--game sadx|sa2] [--profile <name>] Sync profile JSON and legacy *ModLoader.ini")
   puts("  install-loader --game sadx|sa2            Download/install official X-Hax loader (.7z)")
@@ -220,6 +226,20 @@ priv def cmd_list(args: Array[String], start: Usize) -> I32
       c = conflicts[k]
       puts("  ! #{c.mod_a} <-> #{c.mod_b}: #{c.reason}")
       k += 1
+    end
+  end
+
+  dep_issues = deps.analyze_dependencies(list)
+  if dep_issues.len > 0
+    miss_n = deps.count_missing_issues(dep_issues)
+    loc_n = deps.count_local_issues(dep_issues)
+    puts("")
+    puts("Dependency issues detected (#{dep_issues.len}: #{miss_n} missing, #{loc_n} disabled/order) - run 'samm-linux deps' for details:")
+    di: Usize = 0
+    while di < dep_issues.len
+      iss = dep_issues[di]
+      puts("  ! [#{iss.kind}] #{iss.mod_folder} requires #{deps.dep_display_name(iss.dep)} (#{iss.note})")
+      di += 1
     end
   end
   0
@@ -774,6 +794,181 @@ priv def cmd_profile(args: Array[String], start: Usize) -> I32
   0
 end
 
+priv def prompt_risk_agreement() -> Bool
+  puts("")
+  puts("WARNING: #{deps.risk_warning_text()}")
+  puts(deps.risk_warning_detail())
+  puts("Type 'yes' to agree and download, or anything else to cancel:")
+  reader = io.BufReader.new(fs.stdin_file())
+  defer reader.close()
+  lres = reader.read_line()
+  match lres
+  when .ok(line_opt)
+    if line_opt == nil
+      return false
+    end
+    return deps.is_risk_confirmed(line_opt)
+  when .err(_)
+    return false
+  end
+end
+
+priv def cmd_deps(args: Array[String], start: Usize) -> I32
+  game_id = ""
+  mods_dir_arg = ""
+  prof_name = default_profile
+  fix_order = false
+  do_download = false
+
+  i = start
+  while i < args.len
+    tok = args[i]
+    if tok == "--game"
+      if i + 1 >= args.len
+        process.eputs("samm-linux: missing value for --game")
+        return 1
+      end
+      game_id = str.to_lower(args[i + 1])
+      if !is_valid_game_id(game_id)
+        process.eputs("samm-linux: invalid --game '#{game_id}' (expected sadx or sa2)")
+        return 1
+      end
+      i += 2
+    elsif tok == "--mods-dir"
+      if i + 1 >= args.len
+        process.eputs("samm-linux: missing value for --mods-dir")
+        return 1
+      end
+      mods_dir_arg = args[i + 1]
+      i += 2
+    elsif tok == "--profile"
+      if i + 1 >= args.len
+        process.eputs("samm-linux: missing value for --profile")
+        return 1
+      end
+      prof_name = args[i + 1]
+      i += 2
+    elsif tok == "--fix-order"
+      fix_order = true
+      i += 1
+    elsif tok == "--download"
+      do_download = true
+      i += 1
+    else
+      process.eputs("samm-linux: unknown option '#{tok}' for deps")
+      return 1
+    end
+  end
+
+  dir_opt = resolve_mods_dir(game_id, mods_dir_arg)
+  if dir_opt == nil
+    process.eputs("samm-linux: could not locate a mods directory; pass --mods-dir <path>")
+    return 1
+  end
+  target_dir = dir_opt
+
+  active_order = Array[String].new()
+  if game_id.len > 0
+    active_order = load_active_order(game_id, prof_name)
+  end
+
+  list = mods.scan_mods(target_dir, active_order)
+  issues = deps.analyze_dependencies(list)
+  if issues.len == 0
+    puts("All enabled mod dependencies are satisfied (#{list.len} mod(s) scanned).")
+    return 0
+  end
+
+  puts("Dependency issues (#{issues.len}):")
+  ii: Usize = 0
+  while ii < issues.len
+    iss = issues[ii]
+    dname = deps.dep_display_name(iss.dep)
+    if iss.kind == "missing"
+      tag = "manual"
+      if iss.downloadable
+        tag = "auto: #{iss.source_host}"
+      end
+      puts("  [missing] #{iss.mod_folder} -> #{dname} [#{tag}] #{iss.dep.link}")
+      puts("            #{iss.note}")
+    else
+      puts("  [#{iss.kind}] #{iss.mod_folder} -> #{dname}: #{iss.note}")
+    end
+    ii += 1
+  end
+
+  if fix_order
+    if game_id.len == 0
+      process.eputs("samm-linux: --fix-order requires --game sadx or --game sa2")
+      return 1
+    end
+    fixed = deps.fix_local_dependencies(active_order, list)
+    rc = save_active_order(game_id, prof_name, fixed)
+    if rc != 0
+      return rc
+    end
+    active_order = fixed
+    puts("Enabled and reordered local dependencies for #{game_id} (profile '#{prof_name}').")
+  end
+
+  if do_download
+    dl_count = deps.count_downloadable_issues(issues)
+    if dl_count == 0
+      puts("No allowlisted downloadable missing dependencies found.")
+      return 0
+    end
+    puts("")
+    puts("Planned downloads (#{dl_count}):")
+    di: Usize = 0
+    while di < issues.len
+      iss = issues[di]
+      if iss.kind == "missing" and iss.downloadable
+        puts("  - #{deps.dep_display_name(iss.dep)} (#{iss.source_host}): #{iss.dep.link}")
+      end
+      di += 1
+    end
+
+    if !prompt_risk_agreement()
+      puts("Cancelled: user did not agree to download risk warning.")
+      return 1
+    end
+
+    dres = deps.download_missing_dependencies(target_dir, active_order, true)
+    match dres
+    when .err(e)
+      process.eputs("samm-linux: dependency download failed: #{e}")
+      return 1
+    when .ok(out)
+      fi: Usize = 0
+      while fi < out.downloaded_folders.len
+        puts("Installed dependency folder '#{out.downloaded_folders[fi]}'.")
+        fi += 1
+      end
+      si: Usize = 0
+      while si < out.skipped_manual.len
+        puts("Skipped (manual download required): #{out.skipped_manual[si]}")
+        si += 1
+      end
+      ei: Usize = 0
+      while ei < out.errors.len
+        process.eputs("samm-linux: error: #{out.errors[ei]}")
+        ei += 1
+      end
+
+      if game_id.len > 0 and out.downloaded_folders.len > 0
+        rescanned = mods.scan_mods(target_dir, active_order)
+        repaired = deps.fix_local_dependencies(active_order, rescanned)
+        _ = save_active_order(game_id, prof_name, repaired)
+        puts("Updated load order for #{game_id} (run 'samm-linux sync --game #{game_id}' to apply).")
+      end
+      if out.errors.len > 0
+        return 1
+      end
+    end
+  end
+  0
+end
+
 def run_cli(args: Array[String]) -> I32
   if args.len == 0
     print_usage()
@@ -828,6 +1023,8 @@ def run_cli(args: Array[String]) -> I32
     return cmd_uninstall_loader(args, start + 1)
   elsif cmd == "profile"
     return cmd_profile(args, start + 1)
+  elsif cmd == "deps"
+    return cmd_deps(args, start + 1)
   elsif cmd == "gui"
     return gui.run_gui()
   end

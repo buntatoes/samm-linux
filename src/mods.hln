@@ -7,14 +7,23 @@ import path
 import result
 import str
 
+struct ModDep
+  mod_id: String
+  folder: String
+  name: String
+  link: String
+end
+
 struct ModInfo
   folder: String
+  mod_id: String
   name: String
   author: String
   version: String
   description: String
   category: String
   dll_file: String
+  dependencies: Array[ModDep]
   enabled: Bool
   order: I64
   has_ini: Bool
@@ -44,8 +53,121 @@ priv def mod_field(doc: ini.IniDoc, key: String) -> String
   ""
 end
 
+priv def parse_single_dep(entry: String) -> ModDep?
+  trimmed = str.trim(entry)
+  if trimmed.len == 0
+    return nil
+  end
+  parts = str.split(trimmed, '|')
+  dep_id = ""
+  dep_folder = ""
+  dep_name = ""
+  dep_link = ""
+  if parts.len >= 1
+    dep_id = str.trim(parts[0])
+  end
+  if parts.len >= 2
+    dep_folder = str.trim(parts[1])
+  end
+  if parts.len >= 3
+    dep_name = str.trim(parts[2])
+  end
+  if parts.len >= 4
+    # Rejoin remaining segments in case a URL ever contains '|'
+    rest = Array[String].new()
+    ri: Usize = 3
+    while ri < parts.len
+      rest.push(parts[ri])
+      ri += 1
+    end
+    dep_link = str.trim(str.join(rest, "|"))
+  end
+  if dep_id.len == 0 and dep_folder.len == 0 and dep_name.len == 0 and dep_link.len == 0
+    return nil
+  end
+  ModDep.new(dep_id, dep_folder, dep_name, dep_link)
+end
+
+priv def is_numbered_dep_key(key: String) -> Bool
+  low = str.to_lower(key)
+  if !str.starts_with(low, "dependency") or low.len <= 10
+    return false
+  end
+  i: Usize = 10
+  while i < low.len
+    if low[i] < '0' or low[i] > '9'
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+priv def dep_already_present(list: Array[ModDep], cand: ModDep) -> Bool
+  i: Usize = 0
+  while i < list.len
+    cur = list[i]
+    same_id = cand.mod_id.len > 0 and cur.mod_id.len > 0 and str.equal_fold(cand.mod_id, cur.mod_id)
+    same_folder = cand.folder.len > 0 and cur.folder.len > 0 and str.equal_fold(cand.folder, cur.folder)
+    same_name = cand.name.len > 0 and cur.name.len > 0 and str.equal_fold(cand.name, cur.name)
+    same_link = cand.link.len > 0 and cur.link.len > 0 and cand.link == cur.link
+    if same_id or same_folder or (same_name and same_link)
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+priv def push_dep_csv(out: Array[ModDep], raw_csv: String) -> Void
+  items = str.split(raw_csv, ',')
+  i: Usize = 0
+  while i < items.len
+    dep_opt = parse_single_dep(items[i])
+    if dep_opt != nil
+      if !dep_already_present(out, dep_opt)
+        out.push(dep_opt)
+      end
+    end
+    i += 1
+  end
+end
+
+priv def parse_mod_dependencies(doc: ini.IniDoc) -> Array[ModDep]
+  out = Array[ModDep].new()
+  csv_root = ini.get_val(doc, "", "Dependencies")
+  if csv_root != nil and csv_root.len > 0
+    push_dep_csv(out, csv_root)
+  end
+  csv_mod = ini.get_val(doc, "Mod", "Dependencies")
+  if csv_mod != nil and csv_mod.len > 0
+    push_dep_csv(out, csv_mod)
+  end
+
+  si: Usize = 0
+  while si < doc.sections.len
+    sec = doc.sections[si]
+    if sec.name.len == 0 or str.equal_fold(sec.name, "Mod")
+      ei: Usize = 0
+      while ei < sec.entries.len
+        e = sec.entries[ei]
+        if is_numbered_dep_key(e.key)
+          dep_opt = parse_single_dep(e.val)
+          if dep_opt != nil and !dep_already_present(out, dep_opt)
+            out.push(dep_opt)
+          end
+        end
+        ei += 1
+      end
+    end
+    si += 1
+  end
+  out
+end
+
 def parse_mod_ini(folder: String, text: String) -> ModInfo
   doc = ini.parse_ini(text)
+  mod_id = mod_field(doc, "ModID")
   name = mod_field(doc, "Name")
   if name.len == 0
     name = folder
@@ -55,7 +177,8 @@ def parse_mod_ini(folder: String, text: String) -> ModInfo
   description = mod_field(doc, "Description")
   category = mod_field(doc, "Category")
   dll_file = mod_field(doc, "DLLFile")
-  ModInfo.new(folder, name, author, version, description, category, dll_file, false, -1, true)
+  deps = parse_mod_dependencies(doc)
+  ModInfo.new(folder, mod_id, name, author, version, description, category, dll_file, deps, false, -1, true)
 end
 
 priv def find_order_index(order: Array[String], folder: String) -> I64
@@ -153,7 +276,7 @@ def scan_mods(mods_dir: String, active_order: Array[String]) -> Array[ModInfo]
         full = path.join(mods_dir, e.name)
         if e.kind == fs.DirEntryKind.dir or fs.is_dir(full)
           ini_path = find_mod_ini_path(full)
-          info = ModInfo.new(e.name, e.name, "", "", "", "", "", false, -1, false)
+          info = ModInfo.new(e.name, "", e.name, "", "", "", "", "", Array[ModDep].new(), false, -1, false)
           if ini_path != nil
             content = fs.read_file(ini_path)
             if content != nil
@@ -162,7 +285,7 @@ def scan_mods(mods_dir: String, active_order: Array[String]) -> Array[ModInfo]
           end
           ord = find_order_index(active_order, e.name)
           if ord >= 0
-            info = ModInfo.new(info.folder, info.name, info.author, info.version, info.description, info.category, info.dll_file, true, ord, info.has_ini)
+            info = ModInfo.new(info.folder, info.mod_id, info.name, info.author, info.version, info.description, info.category, info.dll_file, info.dependencies, true, ord, info.has_ini)
           end
           out.push(info)
         end

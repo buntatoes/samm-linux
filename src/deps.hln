@@ -1,0 +1,762 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 buntatoes
+#
+# Automatic mod dependency detection, local enable/load-order repair, and
+# hardened HTTPS-only dependency downloading with mandatory user risk agreement.
+
+import "std/fs" as fs
+import "std/json" as json
+import "std/path" as path
+import "std/process" as process
+import "std/rand" as rand
+import "std/result" as res
+import "std/str" as str
+import "archive" as archive
+import "mods" as mods
+
+priv const max_api_bytes_str: String = "2097152"
+priv const max_archive_bytes_str: String = "536870912"
+priv const max_transitive_depth: Usize = 3
+priv const max_total_downloads: Usize = 16
+
+def risk_warning_text() -> String
+  "Downloading mods is always at your own risk."
+end
+
+def risk_warning_detail() -> String
+  "Third-party mods are not cryptographically signed and may contain native DLLs that run under Proton/Wine. Only download from sources you trust."
+end
+
+def is_risk_confirmed(answer: String) -> Bool
+  a = str.to_lower(str.trim(answer))
+  a == "y" or a == "yes" or a == "agree" or a == "i agree"
+end
+
+struct UrlPolicy
+  valid: Bool
+  downloadable: Bool
+  host: String
+  kind: String
+  target: String
+  reason: String
+end
+
+struct DepIssue
+  mod_folder: String
+  mod_name: String
+  dep: mods.ModDep
+  kind: String
+  matched_folder: String
+  downloadable: Bool
+  source_host: String
+  source_kind: String
+  note: String
+end
+
+struct DepDownloadOutcome
+  downloaded_folders: Array[String]
+  skipped_manual: Array[String]
+  errors: Array[String]
+end
+
+def dep_display_name(dep: mods.ModDep) -> String
+  if dep.name.len > 0
+    return dep.name
+  end
+  if dep.folder.len > 0
+    return dep.folder
+  end
+  if dep.mod_id.len > 0
+    return dep.mod_id
+  end
+  dep.link
+end
+
+priv def has_control_or_space(s: String) -> Bool
+  i: Usize = 0
+  while i < s.len
+    c = s[i]
+    if c <= 32 or c == 127
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+priv def is_digits(s: String) -> Bool
+  if s.len == 0
+    return false
+  end
+  i: Usize = 0
+  while i < s.len
+    if s[i] < '0' or s[i] > '9'
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+priv def is_safe_repo_segment(s: String) -> Bool
+  if s.len == 0 or s == "." or s == ".."
+    return false
+  end
+  i: Usize = 0
+  while i < s.len
+    c = s[i]
+    ok = (c >= 'A' and c <= 'Z') or (c >= 'a' and c <= 'z') or \
+         (c >= '0' and c <= '9') or c == '-' or c == '_' or c == '.'
+    if !ok
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+priv def is_allowlisted_host(host_lower: String) -> Bool
+  host_lower == "github.com" or \
+    host_lower == "api.github.com" or \
+    host_lower == "objects.githubusercontent.com" or \
+    host_lower == "release-assets.githubusercontent.com" or \
+    host_lower == "codeload.github.com" or \
+    host_lower == "gamebanana.com" or \
+    host_lower == "www.gamebanana.com" or \
+    host_lower == "files.gamebanana.com"
+end
+
+priv def strip_query_and_fragment(p: String) -> String
+  out = p
+  q = str.index_of(out, "?")
+  if q != nil
+    out = out.slice(0, q).to_string
+  end
+  h = str.index_of(out, "#")
+  if h != nil
+    out = out.slice(0, h).to_string
+  end
+  out
+end
+
+priv def has_supported_archive_ext(url_or_name: String) -> Bool
+  clean = str.to_lower(strip_query_and_fragment(url_or_name))
+  str.ends_with(clean, ".zip") or str.ends_with(clean, ".7z") or str.ends_with(clean, ".rar")
+end
+
+priv def split_path_segments(p: String) -> Array[String]
+  out = Array[String].new()
+  parts = str.split(p, '/')
+  i: Usize = 0
+  while i < parts.len
+    if parts[i].len > 0
+      out.push(parts[i])
+    end
+    i += 1
+  end
+  out
+end
+
+def evaluate_dep_url(raw_url: String) -> UrlPolicy
+  u = str.trim(raw_url)
+  if u.len == 0
+    return UrlPolicy.new(false, false, "", "manual", "", "no download link provided in mod.ini")
+  end
+  if has_control_or_space(u)
+    return UrlPolicy.new(false, false, "", "manual", "", "URL contains whitespace or control characters")
+  end
+  if !str.starts_with(u, "https://")
+    return UrlPolicy.new(false, false, "", "manual", "", "only HTTPS URLs are permitted")
+  end
+
+  after_scheme = u.slice(8, u.len).to_string
+  if after_scheme.len == 0
+    return UrlPolicy.new(false, false, "", "manual", "", "missing host in URL")
+  end
+
+  slash = str.index_of(after_scheme, "/")
+  authority = after_scheme
+  url_path = "/"
+  if slash != nil
+    authority = after_scheme.slice(0, slash).to_string
+    url_path = after_scheme.slice(slash, after_scheme.len).to_string
+  end
+  if str.contains(authority, "@") or str.contains(authority, ":") or str.contains(authority, "\\")
+    return UrlPolicy.new(false, false, "", "manual", "", "userinfo, custom ports, and backslashes are rejected")
+  end
+  host = str.to_lower(authority)
+  if host.len == 0
+    return UrlPolicy.new(false, false, "", "manual", "", "empty host in URL")
+  end
+  if str.contains(url_path, "\\") or str.contains(url_path, "/../") or str.ends_with(url_path, "/..")
+    return UrlPolicy.new(false, false, host, "manual", "", "path traversal sequence rejected")
+  end
+  if !is_allowlisted_host(host)
+    return UrlPolicy.new(true, false, host, "manual", "", "host '#{host}' is not on the auto-download allowlist; download manually")
+  end
+
+  clean_path = strip_query_and_fragment(url_path)
+  segs = split_path_segments(clean_path)
+
+  if host == "github.com"
+    if segs.len >= 6 and is_safe_repo_segment(segs[0]) and is_safe_repo_segment(segs[1]) and \
+       segs[2] == "releases" and segs[3] == "download" and has_supported_archive_ext(clean_path)
+      return UrlPolicy.new(true, true, host, "direct_archive", u, "GitHub release asset")
+    end
+    if segs.len >= 5 and is_safe_repo_segment(segs[0]) and is_safe_repo_segment(segs[1]) and \
+       segs[2] == "releases" and segs[3] == "latest" and segs[4] == "download" and has_supported_archive_ext(clean_path)
+      return UrlPolicy.new(true, true, host, "direct_archive", u, "GitHub latest release asset")
+    end
+    if segs.len >= 2 and is_safe_repo_segment(segs[0]) and is_safe_repo_segment(segs[1])
+      owner = segs[0]
+      repo = segs[1]
+      if str.ends_with(str.to_lower(repo), ".git") and repo.len > 4
+        repo = repo.slice(0, repo.len - 4).to_string
+      end
+      if is_safe_repo_segment(repo)
+        return UrlPolicy.new(true, true, host, "github_repo", "#{owner}/#{repo}", "GitHub latest release (#{owner}/#{repo})")
+      end
+    end
+    return UrlPolicy.new(true, false, host, "manual", "", "unsupported GitHub URL path; download manually")
+  end
+
+  if host == "objects.githubusercontent.com" or host == "release-assets.githubusercontent.com" or host == "files.gamebanana.com"
+    if has_supported_archive_ext(clean_path) or host == "files.gamebanana.com"
+      return UrlPolicy.new(true, true, host, "direct_archive", u, "Direct archive on #{host}")
+    end
+    return UrlPolicy.new(true, false, host, "manual", "", "URL does not reference a supported archive (.zip/.7z/.rar)")
+  end
+
+  if host == "gamebanana.com" or host == "www.gamebanana.com"
+    if segs.len >= 2 and str.to_lower(segs[0]) == "mods"
+      if is_digits(segs[1])
+        return UrlPolicy.new(true, true, "gamebanana.com", "gamebanana_mod", segs[1], "GameBanana Mod ##{segs[1]}")
+      end
+      if segs.len >= 3 and str.to_lower(segs[1]) == "download" and is_digits(segs[2])
+        return UrlPolicy.new(true, true, "gamebanana.com", "gamebanana_mod", segs[2], "GameBanana Mod ##{segs[2]}")
+      end
+    end
+    if segs.len >= 2 and str.to_lower(segs[0]) == "dl" and is_digits(segs[1])
+      return UrlPolicy.new(true, true, "gamebanana.com", "direct_archive", u, "GameBanana download ##{segs[1]}")
+    end
+    return UrlPolicy.new(true, false, host, "manual", "", "unsupported GameBanana URL path; download manually")
+  end
+
+  UrlPolicy.new(true, false, host, "manual", "", "host '#{host}' requires a direct archive or supported page URL")
+end
+
+priv def mod_matches_dep(m: mods.ModInfo, dep: mods.ModDep) -> Bool
+  if dep.mod_id.len > 0 and m.mod_id.len > 0 and str.equal_fold(m.mod_id, dep.mod_id)
+    return true
+  end
+  if dep.folder.len > 0 and str.equal_fold(m.folder, dep.folder)
+    return true
+  end
+  if dep.name.len > 0 and str.equal_fold(m.name, dep.name)
+    return true
+  end
+  if dep.mod_id.len > 0 and str.equal_fold(m.folder, dep.mod_id)
+    return true
+  end
+  false
+end
+
+priv def find_installed_dep(list: Array[mods.ModInfo], dep: mods.ModDep) -> mods.ModInfo?
+  i: Usize = 0
+  while i < list.len
+    if mod_matches_dep(list[i], dep)
+      return list[i]
+    end
+    i += 1
+  end
+  nil
+end
+
+def analyze_mod_dependencies(m: mods.ModInfo, all_mods: Array[mods.ModInfo]) -> Array[DepIssue]
+  out = Array[DepIssue].new()
+  di: Usize = 0
+  while di < m.dependencies.len
+    dep = m.dependencies[di]
+    found = find_installed_dep(all_mods, dep)
+    if found == nil
+      pol = evaluate_dep_url(dep.link)
+      out.push(DepIssue.new(m.folder, m.name, dep, "missing", "", pol.downloadable, pol.host, pol.kind, pol.reason))
+    elsif !found.enabled
+      out.push(DepIssue.new(m.folder, m.name, dep, "disabled", found.folder, false, "", "", "installed in '#{found.folder}' but disabled"))
+    elsif m.enabled and found.order > m.order
+      out.push(DepIssue.new(m.folder, m.name, dep, "load_order", found.folder, false, "", "", "'#{found.folder}' (##{found.order}) should load before '#{m.folder}' (##{m.order})"))
+    end
+    di += 1
+  end
+  out
+end
+
+def analyze_dependencies(list: Array[mods.ModInfo]) -> Array[DepIssue]
+  out = Array[DepIssue].new()
+  i: Usize = 0
+  while i < list.len
+    m = list[i]
+    if m.enabled
+      sub = analyze_mod_dependencies(m, list)
+      j: Usize = 0
+      while j < sub.len
+        out.push(sub[j])
+        j += 1
+      end
+    end
+    i += 1
+  end
+  out
+end
+
+def count_missing_issues(issues: Array[DepIssue]) -> Usize
+  n: Usize = 0
+  i: Usize = 0
+  while i < issues.len
+    if issues[i].kind == "missing"
+      n += 1
+    end
+    i += 1
+  end
+  n
+end
+
+def count_downloadable_issues(issues: Array[DepIssue]) -> Usize
+  n: Usize = 0
+  i: Usize = 0
+  while i < issues.len
+    if issues[i].kind == "missing" and issues[i].downloadable
+      n += 1
+    end
+    i += 1
+  end
+  n
+end
+
+def count_local_issues(issues: Array[DepIssue]) -> Usize
+  n: Usize = 0
+  i: Usize = 0
+  while i < issues.len
+    if issues[i].kind == "disabled" or issues[i].kind == "load_order"
+      n += 1
+    end
+    i += 1
+  end
+  n
+end
+
+priv def order_index_ci(order: Array[String], folder: String) -> I64
+  i: Usize = 0
+  while i < order.len
+    if str.equal_fold(order[i], folder)
+      return i.to_i64
+    end
+    i += 1
+  end
+  -1
+end
+
+def fix_local_dependencies(order: Array[String], list: Array[mods.ModInfo]) -> Array[String]
+  cur = Array[String].new()
+  ci: Usize = 0
+  while ci < order.len
+    cur.push(order[ci])
+    ci += 1
+  end
+
+  # Repeat up to a bounded pass count to handle transitive local dependencies without looping on cycles.
+  max_passes = list.len + 2
+  if max_passes > 64
+    max_passes = 64
+  end
+  pass: Usize = 0
+  while pass < max_passes
+    changed = false
+    mi: Usize = 0
+    while mi < list.len
+      m = list[mi]
+      m_idx = order_index_ci(cur, m.folder)
+      if m_idx >= 0
+        di: Usize = 0
+        while di < m.dependencies.len
+          dep = m.dependencies[di]
+          found = find_installed_dep(list, dep)
+          if found != nil and !str.equal_fold(found.folder, m.folder)
+            d_idx = order_index_ci(cur, found.folder)
+            if d_idx < 0
+              cur = mods.set_mod_enabled(cur, found.folder, true)
+              cur = mods.move_mod(cur, found.folder, m_idx)
+              m_idx = order_index_ci(cur, m.folder)
+              changed = true
+            elsif d_idx > m_idx
+              cur = mods.move_mod(cur, found.folder, m_idx)
+              m_idx = order_index_ci(cur, m.folder)
+              changed = true
+            end
+          end
+          di += 1
+        end
+      end
+      mi += 1
+    end
+    if !changed
+      break
+    end
+    pass += 1
+  end
+  cur
+end
+
+def extract_github_release_asset_url(api_json: String) -> res.Result[String, String]
+  root = json.parse(api_json)?
+  assets_opt = json.obj_get(root, "assets")
+  if assets_opt == nil
+    return res.Result[String, String].err("GitHub release has no assets")
+  end
+  arr_opt = json.as_arr(assets_opt)
+  if arr_opt == nil
+    return res.Result[String, String].err("GitHub release assets field is not an array")
+  end
+  arr = arr_opt
+  i: Usize = 0
+  while i < arr.len
+    item = arr[i]
+    url_opt = json.obj_get_str(item, "browser_download_url")
+    name_opt = json.obj_get_str(item, "name")
+    if url_opt != nil and url_opt.len > 0
+      check_name = url_opt
+      if name_opt != nil and name_opt.len > 0
+        check_name = name_opt
+      end
+      if has_supported_archive_ext(check_name)
+        pol = evaluate_dep_url(url_opt)
+        if pol.downloadable
+          return res.Result[String, String].ok(url_opt)
+        end
+      end
+    end
+    i += 1
+  end
+  res.Result[String, String].err("no supported archive asset (.zip/.7z/.rar) found in latest GitHub release")
+end
+
+def extract_gamebanana_file_url(api_json: String) -> res.Result[String, String]
+  root = json.parse(api_json)?
+  files_opt = json.obj_get(root, "_aFiles")
+  if files_opt == nil
+    return res.Result[String, String].err("GameBanana response has no _aFiles list")
+  end
+  arr_opt = json.as_arr(files_opt)
+  if arr_opt == nil
+    return res.Result[String, String].err("GameBanana _aFiles field is not an array")
+  end
+  arr = arr_opt
+  fallback_url = ""
+  i: Usize = 0
+  while i < arr.len
+    item = arr[i]
+    dl_opt = json.obj_get_str(item, "_sDownloadUrl")
+    fname_opt = json.obj_get_str(item, "_sFile")
+    if dl_opt != nil and dl_opt.len > 0
+      pol = evaluate_dep_url(dl_opt)
+      if pol.downloadable
+        if fname_opt != nil and has_supported_archive_ext(fname_opt)
+          return res.Result[String, String].ok(dl_opt)
+        end
+        if fallback_url.len == 0
+          fallback_url = dl_opt
+        end
+      end
+    end
+    i += 1
+  end
+  if fallback_url.len > 0
+    return res.Result[String, String].ok(fallback_url)
+  end
+  res.Result[String, String].err("no supported archive file found on GameBanana mod page")
+end
+
+def detect_archive_magic_bytes(hdr: Slice[U8]) -> String
+  if hdr.len >= 4 and hdr[0] == 0x50 and hdr[1] == 0x4B and \
+     ((hdr[2] == 0x03 and hdr[3] == 0x04) or (hdr[2] == 0x05 and hdr[3] == 0x06))
+    return "zip"
+  end
+  if hdr.len >= 6 and hdr[0] == 0x37 and hdr[1] == 0x7A and hdr[2] == 0xBC and \
+     hdr[3] == 0xAF and hdr[4] == 0x27 and hdr[5] == 0x1C
+    return "7z"
+  end
+  if hdr.len >= 7 and hdr[0] == 0x52 and hdr[1] == 0x61 and hdr[2] == 0x72 and \
+     hdr[3] == 0x21 and hdr[4] == 0x1A and hdr[5] == 0x07
+    return "rar"
+  end
+  "unknown"
+end
+
+def detect_archive_magic_file(file_path: String) -> res.Result[String, String]
+  f = fs.open_read(file_path)?
+  defer f.close()
+  buf = Heap.alloc_slice[U8](16)
+  defer Heap.free_slice(buf)
+  n = f.read(buf)?
+  res.Result[String, String].ok(detect_archive_magic_bytes(buf.slice(0, n)))
+end
+
+priv def cleanup_tmp_dir(p: String) -> Void
+  _ = fs.remove_all(p)
+end
+
+priv def make_private_temp_dir(prefix: String) -> res.Result[String, String]
+  base = fs.temp_dir()
+  attempt: Usize = 0
+  while attempt < 16
+    tok = rand.hex_token(12)?
+    cand = path.join(base, "#{prefix}_#{process.pid()}_#{tok}")
+    if fs.mkdir(cand)
+      return res.Result[String, String].ok(cand)
+    end
+    attempt += 1
+  end
+  res.Result[String, String].err("failed to create unique temporary directory")
+end
+
+priv def fetch_https_json(url: String) -> res.Result[String, String]
+  if process.look_path("curl") == nil
+    return res.Result[String, String].err("curl not found in PATH")
+  end
+  args = Array[String].new()
+  args.push("-fsSL")
+  args.push("--proto")
+  args.push("=https")
+  args.push("--proto-redir")
+  args.push("=https")
+  args.push("--tlsv1.2")
+  args.push("--max-redirs")
+  args.push("5")
+  args.push("--max-time")
+  args.push("30")
+  args.push("--max-filesize")
+  args.push(max_api_bytes_str)
+  args.push("-A")
+  args.push("samm-linux/0.1.0")
+  args.push("--")
+  args.push(url)
+
+  out = process.capture("curl", args)?
+  if out.status != 0
+    detail = str.trim(out.stderr)
+    if detail.len > 160
+      detail = detail.slice(0, 160).to_string
+    end
+    if detail.len > 0
+      return res.Result[String, String].err("metadata request failed: #{detail}")
+    end
+    return res.Result[String, String].err("metadata request failed with curl status #{out.status}")
+  end
+  res.Result[String, String].ok(out.stdout)
+end
+
+priv def download_https_file(url: String, dst_path: String) -> res.Result[Bool, String]
+  if process.look_path("curl") == nil
+    return res.Result[Bool, String].err("curl not found in PATH")
+  end
+  args = Array[String].new()
+  args.push("-fSL")
+  args.push("--proto")
+  args.push("=https")
+  args.push("--proto-redir")
+  args.push("=https")
+  args.push("--tlsv1.2")
+  args.push("--max-redirs")
+  args.push("5")
+  args.push("--max-time")
+  args.push("120")
+  args.push("--max-filesize")
+  args.push(max_archive_bytes_str)
+  args.push("-A")
+  args.push("samm-linux/0.1.0")
+  args.push("-o")
+  args.push(dst_path)
+  args.push("--")
+  args.push(url)
+
+  out = process.capture("curl", args)?
+  if out.status != 0
+    detail = str.trim(out.stderr)
+    if detail.len > 160
+      detail = detail.slice(0, 160).to_string
+    end
+    if detail.len > 0
+      return res.Result[Bool, String].err("download failed: #{detail}")
+    end
+    return res.Result[Bool, String].err("download failed with curl status #{out.status}")
+  end
+  res.Result[Bool, String].ok(true)
+end
+
+priv def dir_has_mod_ini(mod_dir: String) -> Bool
+  listing = fs.list_dir(mod_dir)
+  match listing
+  when .ok(entries)
+    i: Usize = 0
+    while i < entries.len
+      e = entries[i]
+      if str.equal_fold(e.name, "mod.ini")
+        full = path.join(mod_dir, e.name)
+        if !fs.is_symlink(full) and fs.is_file(full)
+          return true
+        end
+      end
+      i += 1
+    end
+  when .err(_)
+  end
+  false
+end
+
+def install_verified_dep_archive(archive_path: String, mods_dir: String) -> res.Result[String, String]
+  magic = detect_archive_magic_file(archive_path)?
+  if magic == "unknown"
+    return res.Result[String, String].err("downloaded file is not a valid .zip, .7z, or .rar archive")
+  end
+
+  stage_root = make_private_temp_dir("samm_dep_stage")?
+  defer cleanup_tmp_dir(stage_root)
+
+  # Ensure the file has a matching extension so archive extractors handle it uniformly.
+  staged_arc = path.join(stage_root, "dep_payload.#{magic}")
+  _ = archive.copy_single_file_safe(archive_path, staged_arc)?
+
+  stage_mods = path.join(stage_root, "mods")
+  if !fs.mkdir(stage_mods)
+    return res.Result[String, String].err("failed to create staged mods directory")
+  end
+
+  staged_folder = ""
+  if magic == "zip"
+    staged_folder = archive.install_zip_archive(staged_arc, stage_mods)?
+  else
+    staged_folder = archive.install_external_archive(staged_arc, stage_mods, magic)?
+  end
+
+  staged_mod_path = path.join(stage_mods, staged_folder)
+  if !dir_has_mod_ini(staged_mod_path)
+    return res.Result[String, String].err("downloaded archive '#{staged_folder}' does not contain a valid mod.ini; refused to install")
+  end
+
+  archive.install_mod_folder(staged_mod_path, mods_dir)
+end
+
+def download_and_install_dependency(dep: mods.ModDep, mods_dir: String, risk_agreed: Bool) -> res.Result[String, String]
+  if !risk_agreed
+    return res.Result[String, String].err("#{risk_warning_text()} Explicit user agreement is required before downloading.")
+  end
+  if mods_dir.len == 0
+    return res.Result[String, String].err("no mods directory configured")
+  end
+
+  pol = evaluate_dep_url(dep.link)
+  if !pol.downloadable
+    return res.Result[String, String].err(pol.reason)
+  end
+
+  final_url = pol.target
+  if pol.kind == "github_repo"
+    api_url = "https://api.github.com/repos/#{pol.target}/releases/latest"
+    body = fetch_https_json(api_url)?
+    final_url = extract_github_release_asset_url(body)?
+  elsif pol.kind == "gamebanana_mod"
+    api_url = "https://gamebanana.com/apiv11/Mod/#{pol.target}/ProfilePage"
+    body = fetch_https_json(api_url)?
+    final_url = extract_gamebanana_file_url(body)?
+  end
+
+  final_pol = evaluate_dep_url(final_url)
+  if !final_pol.downloadable
+    return res.Result[String, String].err("resolved asset URL rejected: #{final_pol.reason}")
+  end
+
+  dl_dir = make_private_temp_dir("samm_dep_dl")?
+  defer cleanup_tmp_dir(dl_dir)
+
+  dl_file = path.join(dl_dir, "download.bin")
+  _ = download_https_file(final_url, dl_file)?
+  install_verified_dep_archive(dl_file, mods_dir)
+end
+
+priv def dep_dedup_key(dep: mods.ModDep) -> String
+  if dep.link.len > 0
+    return "url:" + str.to_lower(dep.link)
+  end
+  if dep.mod_id.len > 0
+    return "id:" + str.to_lower(dep.mod_id)
+  end
+  if dep.folder.len > 0
+    return "dir:" + str.to_lower(dep.folder)
+  end
+  "name:" + str.to_lower(dep.name)
+end
+
+priv def str_list_has(list: Array[String], val: String) -> Bool
+  i: Usize = 0
+  while i < list.len
+    if list[i] == val
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+def download_missing_dependencies(mods_dir: String, active_order: Array[String], risk_agreed: Bool) -> res.Result[DepDownloadOutcome, String]
+  if !risk_agreed
+    return res.Result[DepDownloadOutcome, String].err("#{risk_warning_text()} Explicit user agreement is required before downloading.")
+  end
+
+  downloaded = Array[String].new()
+  skipped = Array[String].new()
+  errors = Array[String].new()
+  attempted = Array[String].new()
+  order_work = Array[String].new()
+  oi: Usize = 0
+  while oi < active_order.len
+    order_work.push(active_order[oi])
+    oi += 1
+  end
+
+  depth: Usize = 0
+  while depth < max_transitive_depth and downloaded.len < max_total_downloads
+    scanned = mods.scan_mods(mods_dir, order_work)
+    issues = analyze_dependencies(scanned)
+    installed_any = false
+    ii: Usize = 0
+    while ii < issues.len and downloaded.len < max_total_downloads
+      iss = issues[ii]
+      if iss.kind == "missing"
+        key = dep_dedup_key(iss.dep)
+        if !str_list_has(attempted, key)
+          attempted.push(key)
+          if !iss.downloadable
+            skipped.push("#{dep_display_name(iss.dep)} (#{iss.note})")
+          else
+            dres = download_and_install_dependency(iss.dep, mods_dir, risk_agreed)
+            match dres
+            when .ok(folder)
+              downloaded.push(folder)
+              order_work = mods.set_mod_enabled(order_work, folder, true)
+              installed_any = true
+            when .err(e)
+              errors.push("#{dep_display_name(iss.dep)}: #{e}")
+            end
+          end
+        end
+      end
+      ii += 1
+    end
+    if !installed_any
+      break
+    end
+    depth += 1
+  end
+
+  res.Result[DepDownloadOutcome, String].ok(DepDownloadOutcome.new(downloaded, skipped, errors))
+end

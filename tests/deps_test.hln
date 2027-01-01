@@ -1,0 +1,259 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 buntatoes
+#
+# Unit and offline integration tests for automatic dependency detection,
+# strict HTTPS allowlist validation, archive magic checks, mod.ini verification,
+# and mandatory user risk agreement enforcement.
+
+import "std/fs" as fs
+import "std/hash/crc32" as crc32
+import "std/path" as path
+import "std/process" as process
+import "std/result" as res
+import "std/str" as str
+import "std/test" as t
+import "cli" as cli
+import "deps" as deps
+import "mods" as mods
+
+priv def push_u16_le(buf: Array[U8], v: U32) -> Void
+  buf.push((v & 0xFF).to_u8)
+  buf.push(((v >> 8) & 0xFF).to_u8)
+end
+
+priv def push_u32_le(buf: Array[U8], v: U32) -> Void
+  buf.push((v & 0xFF).to_u8)
+  buf.push(((v >> 8) & 0xFF).to_u8)
+  buf.push(((v >> 16) & 0xFF).to_u8)
+  buf.push(((v >> 24) & 0xFF).to_u8)
+end
+
+priv def push_str_bytes(buf: Array[U8], s: String) -> Void
+  i: Usize = 0
+  while i < s.len
+    buf.push(s[i])
+    i += 1
+  end
+end
+
+priv def write_single_entry_zip(zip_path: String, entry_name: String, content: String) -> Bool
+  data = Array[U8].new()
+  push_str_bytes(data, content)
+  crc = crc32.checksum(data.as_slice)
+  name_len = entry_name.len.to_u32
+  data_len = content.len.to_u32
+
+  out = Array[U8].new()
+  # Local file header
+  push_u32_le(out, 0x04034B50)
+  push_u16_le(out, 20)
+  push_u16_le(out, 0)
+  push_u16_le(out, 0)
+  push_u16_le(out, 0)
+  push_u16_le(out, 0)
+  push_u32_le(out, crc)
+  push_u32_le(out, data_len)
+  push_u32_le(out, data_len)
+  push_u16_le(out, name_len)
+  push_u16_le(out, 0)
+  push_str_bytes(out, entry_name)
+  push_str_bytes(out, content)
+
+  cd_off = out.len.to_u32
+  # Central directory header
+  push_u32_le(out, 0x02014B50)
+  push_u16_le(out, 20)
+  push_u16_le(out, 20)
+  push_u16_le(out, 0)
+  push_u16_le(out, 0)
+  push_u16_le(out, 0)
+  push_u16_le(out, 0)
+  push_u32_le(out, crc)
+  push_u32_le(out, data_len)
+  push_u32_le(out, data_len)
+  push_u16_le(out, name_len)
+  push_u16_le(out, 0)
+  push_u16_le(out, 0)
+  push_u16_le(out, 0)
+  push_u16_le(out, 0)
+  push_u32_le(out, 0)
+  push_u32_le(out, 0)
+  push_str_bytes(out, entry_name)
+
+  cd_sz = out.len.to_u32 - cd_off
+  # End of central directory
+  push_u32_le(out, 0x06054B50)
+  push_u16_le(out, 0)
+  push_u16_le(out, 0)
+  push_u16_le(out, 1)
+  push_u16_le(out, 1)
+  push_u32_le(out, cd_sz)
+  push_u32_le(out, cd_off)
+  push_u16_le(out, 0)
+
+  fs.write_file(zip_path, out.as_slice.to_string)
+end
+
+priv def make_dep_test_root(tag: String) -> String
+  root = path.join(fs.temp_dir(), "samm_deps_test_#{process.pid()}_#{tag}")
+  _ = fs.remove_all(root)
+  _ = fs.mkdir_all(root)
+  root
+end
+
+def test_parse_mod_ini_dependencies_and_mod_id() -> Void
+  ini_txt = "ModID=sa2.cool.mod\nName=Cool Mod\nDependencies=sa2.render.fix|SA2RenderFix|SA2 Render Fix|https://github.com/shaddatic/sa2b-render-fix,sa2.helper|HelperMod|Helper|https://gamebanana.com/mods/12345\nDependency1=sa2.legacy|LegacyDep|Legacy Dep|https://github.com/example/legacy\n"
+  m = mods.parse_mod_ini("cool-mod", ini_txt)
+  t.assert_eq_str(m.mod_id, "sa2.cool.mod", "ModID parsed")
+  t.assert_eq(m.dependencies.len, 3, "parsed CSV + numbered Dependency1")
+  t.assert_eq_str(m.dependencies[0].mod_id, "sa2.render.fix", "dep 0 mod_id")
+  t.assert_eq_str(m.dependencies[0].folder, "SA2RenderFix", "dep 0 folder")
+  t.assert_eq_str(m.dependencies[0].name, "SA2 Render Fix", "dep 0 name")
+  t.assert_eq_str(m.dependencies[0].link, "https://github.com/shaddatic/sa2b-render-fix", "dep 0 link")
+  t.assert_eq_str(m.dependencies[1].mod_id, "sa2.helper", "dep 1 mod_id")
+  t.assert_eq_str(m.dependencies[2].mod_id, "sa2.legacy", "dep 2 legacy mod_id")
+end
+
+def test_analyze_and_fix_local_dependencies() -> Void
+  tmp = make_dep_test_root("analyze")
+  defer fs.remove_all(tmp)
+  mods_dir = path.join(tmp, "mods")
+  _ = fs.mkdir_all(path.join(mods_dir, "top-mod"))
+  _ = fs.mkdir_all(path.join(mods_dir, "base-lib"))
+  _ = fs.mkdir_all(path.join(mods_dir, "late-lib"))
+
+  _ = fs.write_file(path.join(mods_dir, "top-mod/mod.ini"), "ModID=sa2.top\nName=Top Mod\nDependencies=sa2.base|base-lib|Base Lib|https://github.com/org/base,sa2.late|late-lib|Late Lib|,sa2.missing|MissingMod|Missing Mod|https://github.com/org/missing\n")
+  _ = fs.write_file(path.join(mods_dir, "base-lib/mod.ini"), "ModID=sa2.base\nName=Base Lib\n")
+  _ = fs.write_file(path.join(mods_dir, "late-lib/mod.ini"), "ModID=sa2.late\nName=Late Lib\n")
+
+  # top-mod is #0, late-lib is #1 (wrong order), base-lib is disabled, missing is absent.
+  order = ["top-mod", "late-lib"]
+  list = mods.scan_mods(mods_dir, order)
+  issues = deps.analyze_dependencies(list)
+  t.assert_eq(issues.len, 3, "detected disabled, load_order, and missing issues")
+  t.assert_eq(deps.count_missing_issues(issues), 1, "1 missing dep")
+  t.assert_eq(deps.count_downloadable_issues(issues), 1, "1 downloadable dep")
+  t.assert_eq(deps.count_local_issues(issues), 2, "2 local dep issues")
+
+  fixed = deps.fix_local_dependencies(order, list)
+  t.assert_eq(fixed.len, 3, "base-lib enabled in fixed order")
+  list2 = mods.scan_mods(mods_dir, fixed)
+  issues2 = deps.analyze_dependencies(list2)
+  t.assert_eq(deps.count_local_issues(issues2), 0, "zero local dep issues after fix_local_dependencies")
+  t.assert_eq(deps.count_missing_issues(issues2), 1, "missing dep still reported")
+end
+
+def test_url_allowlist_and_security_rejections() -> Void
+  p_gh_repo = deps.evaluate_dep_url("https://github.com/X-Hax/sa2-mod-loader")
+  t.assert(p_gh_repo.downloadable, "github repo allowed")
+  t.assert_eq_str(p_gh_repo.kind, "github_repo", "github repo kind")
+  t.assert_eq_str(p_gh_repo.target, "X-Hax/sa2-mod-loader", "github repo target")
+
+  p_gh_asset = deps.evaluate_dep_url("https://github.com/X-Hax/sa2-mod-loader/releases/latest/download/Mod.zip")
+  t.assert(p_gh_asset.downloadable, "github latest download zip allowed")
+  t.assert_eq_str(p_gh_asset.kind, "direct_archive", "direct_archive kind")
+
+  p_gb = deps.evaluate_dep_url("https://gamebanana.com/mods/48572")
+  t.assert(p_gb.downloadable, "gamebanana mod allowed")
+  t.assert_eq_str(p_gb.kind, "gamebanana_mod", "gamebanana_mod kind")
+  t.assert_eq_str(p_gb.target, "48572", "gamebanana id extracted")
+
+  p_gb_dl = deps.evaluate_dep_url("https://gamebanana.com/mods/download/48572")
+  t.assert(p_gb_dl.downloadable, "gamebanana mods/download allowed")
+  t.assert_eq_str(p_gb_dl.target, "48572", "gamebanana download id extracted")
+
+  # Security rejections
+  t.assert(!deps.evaluate_dep_url("http://github.com/X-Hax/sa2-mod-loader").downloadable, "http rejected")
+  t.assert(!deps.evaluate_dep_url("file:///etc/passwd").downloadable, "file scheme rejected")
+  t.assert(!deps.evaluate_dep_url("https://github.com@evil.example/foo/bar").downloadable, "userinfo spoofing rejected")
+  t.assert(!deps.evaluate_dep_url("https://evil.example/mod.zip").downloadable, "untrusted host rejected")
+  t.assert(!deps.evaluate_dep_url("https://127.0.0.1/mod.zip").downloadable, "loopback IP rejected")
+  t.assert(!deps.evaluate_dep_url("https://github.com:8443/X-Hax/sa2-mod-loader").downloadable, "custom port rejected")
+  t.assert(!deps.evaluate_dep_url("https://github.com/X-Hax/../secret").downloadable, "path traversal rejected")
+  t.assert(!deps.evaluate_dep_url("https://github.com/X-Hax/repo\n-o /tmp/pwn").downloadable, "control char rejected")
+end
+
+def test_api_json_extractors_and_magic_bytes() -> Void
+  gh_json = "{\"assets\":[{\"name\":\"notes.txt\",\"browser_download_url\":\"https://github.com/o/r/releases/download/v1/notes.txt\"},{\"name\":\"MyMod.zip\",\"browser_download_url\":\"https://github.com/o/r/releases/download/v1/MyMod.zip\"}]}"
+  r_gh = deps.extract_github_release_asset_url(gh_json)
+  t.assert(res.is_ok(r_gh), "github zip asset extracted")
+  match r_gh
+  when .ok(u)
+    t.assert_eq_str(u, "https://github.com/o/r/releases/download/v1/MyMod.zip", "github asset url")
+  when .err(_)
+    t.fail("expected github asset url")
+  end
+
+  gh_evil = "{\"assets\":[{\"name\":\"MyMod.zip\",\"browser_download_url\":\"https://evil.example/MyMod.zip\"}]}"
+  t.assert(res.is_err(deps.extract_github_release_asset_url(gh_evil)), "untrusted github asset host rejected")
+
+  gb_json = "{\"_aFiles\":[{\"_sFile\":\"CoolMod.7z\",\"_sDownloadUrl\":\"https://gamebanana.com/dl/999999\"}]}"
+  r_gb = deps.extract_gamebanana_file_url(gb_json)
+  t.assert(res.is_ok(r_gb), "gamebanana file extracted")
+  match r_gb
+  when .ok(u)
+    t.assert_eq_str(u, "https://gamebanana.com/dl/999999", "gamebanana dl url")
+  when .err(_)
+    t.fail("expected gamebanana url")
+  end
+
+  zip_hdr: Array[U8] = [0x50, 0x4B, 0x03, 0x04, 0x14, 0x00]
+  z7_hdr: Array[U8] = [0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C]
+  rar_hdr: Array[U8] = [0x52, 0x61, 0x72, 0x21, 0x1A, 0x07, 0x01]
+  html_hdr: Array[U8] = ['<', '!', 'D', 'O', 'C', 'T', 'Y', 'P']
+  t.assert_eq_str(deps.detect_archive_magic_bytes(zip_hdr.as_slice), "zip", "zip magic")
+  t.assert_eq_str(deps.detect_archive_magic_bytes(z7_hdr.as_slice), "7z", "7z magic")
+  t.assert_eq_str(deps.detect_archive_magic_bytes(rar_hdr.as_slice), "rar", "rar magic")
+  t.assert_eq_str(deps.detect_archive_magic_bytes(html_hdr.as_slice), "unknown", "html rejected")
+end
+
+def test_mandatory_risk_agreement_and_staged_install() -> Void
+  t.assert(str.contains(deps.risk_warning_text(), "Downloading mods is always at your own risk"), "required risk warning wording present")
+  t.assert(deps.is_risk_confirmed("yes"), "yes confirms")
+  t.assert(deps.is_risk_confirmed("Y"), "Y confirms")
+  t.assert(deps.is_risk_confirmed("I agree"), "I agree confirms")
+  t.assert(!deps.is_risk_confirmed(""), "empty rejects")
+  t.assert(!deps.is_risk_confirmed("no"), "no rejects")
+  t.assert(!deps.is_risk_confirmed("maybe"), "maybe rejects")
+
+  tmp = make_dep_test_root("risk_and_stage")
+  defer fs.remove_all(tmp)
+  mods_dir = path.join(tmp, "mods")
+  _ = fs.mkdir_all(mods_dir)
+
+  dep = mods.ModDep.new("sa2.dep", "DepMod", "Dep Mod", "https://github.com/org/dep")
+  r_refuse = deps.download_and_install_dependency(dep, mods_dir, false)
+  t.assert(res.is_err(r_refuse), "download refused without risk agreement")
+  match r_refuse
+  when .err(msg)
+    t.assert(str.contains(msg, "Downloading mods is always at your own risk"), "refusal mentions risk warning")
+  when .ok(_)
+    t.fail("must not succeed without agreement")
+  end
+
+  r_batch_refuse = deps.download_missing_dependencies(mods_dir, Array[String].new(), false)
+  t.assert(res.is_err(r_batch_refuse), "batch download refused without risk agreement")
+
+  # Valid zip with mod.ini installs cleanly through verified staging
+  good_zip = path.join(tmp, "good_dep.bin")
+  t.assert(write_single_entry_zip(good_zip, "GoodDep/mod.ini", "ModID=sa2.good.dep\nName=Good Dep\n"), "wrote valid zip")
+  r_good = deps.install_verified_dep_archive(good_zip, mods_dir)
+  t.assert(res.is_ok(r_good), "verified zip with mod.ini installs")
+  t.assert(fs.is_file(path.join(mods_dir, "GoodDep/mod.ini")), "installed mod.ini present")
+
+  # Zip without mod.ini is rejected without touching mods_dir
+  bad_zip = path.join(tmp, "bad_dep.bin")
+  t.assert(write_single_entry_zip(bad_zip, "FakeMod/payload.dll", "not a mod"), "wrote zip without mod.ini")
+  r_bad = deps.install_verified_dep_archive(bad_zip, mods_dir)
+  t.assert(res.is_err(r_bad), "zip without mod.ini refused")
+  t.assert(!fs.exists(path.join(mods_dir, "FakeMod")), "refused archive did not pollute mods_dir")
+
+  # Non-archive HTML payload rejected by magic check
+  html_file = path.join(tmp, "error.zip")
+  _ = fs.write_file(html_file, "<html><body>404 Not Found</body></html>")
+  t.assert(res.is_err(deps.install_verified_dep_archive(html_file, mods_dir)), "HTML disguised as zip rejected")
+
+  # CLI read-only deps check runs cleanly
+  rc_cli = cli.run_cli(["deps", "--mods-dir", mods_dir])
+  t.assert_eq_i64(rc_cli.to_i64, 0, "cli deps read-only succeeds")
+end

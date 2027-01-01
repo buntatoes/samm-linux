@@ -17,6 +17,7 @@ import "hlgui/app" as app
 import "hlgui/theme" as th
 import "hlgui/ui" as ui
 import "archive" as archive
+import "deps" as deps
 import "loader" as loader
 import "steam" as steam
 import "mods" as mods
@@ -327,6 +328,7 @@ class GuiState
   active_order: Array[String]
   mod_list: Array[mods.ModInfo]
   conflicts: Array[mods.ModConflict]
+  dep_issues: Array[deps.DepIssue]
   selected_idx: I32
   current_mods_dir: String
   current_loader_ini: String
@@ -341,6 +343,9 @@ class GuiState
   install_modal_open: Bool
   install_zip_path: String
   modal_action: I32
+  deps_modal_open: Bool
+  deps_risk_agreed: Bool
+  deps_modal_action: I32
   is_preview: Bool
 
   def initialize(preview_mode: Bool = false)
@@ -349,6 +354,7 @@ class GuiState
     @active_order = Array[String].new()
     @mod_list = Array[mods.ModInfo].new()
     @conflicts = Array[mods.ModConflict].new()
+    @dep_issues = Array[deps.DepIssue].new()
     @selected_idx = 0
     @current_mods_dir = ""
     @current_loader_ini = ""
@@ -363,6 +369,9 @@ class GuiState
     @install_modal_open = false
     @install_zip_path = ""
     @modal_action = 0
+    @deps_modal_open = false
+    @deps_risk_agreed = false
+    @deps_modal_action = 0
     @is_preview = preview_mode
     if !preview_mode
       @games = steam.discover_games()
@@ -477,8 +486,9 @@ class GuiState
       @launch_hint = steam.launch_option_hint(g)
       @mod_list = mods.scan_mods(g.mods_dir, @active_order)
       @conflicts = mods.detect_conflicts(@mod_list)
+      @dep_issues = deps.analyze_dependencies(@mod_list)
       self.refresh_loader_status()
-      @status_line = "Loaded #{@mod_list.len} mod(s) for #{self.active_game_name()} (#{@conflicts.len} conflict(s))."
+      @status_line = "Loaded #{@mod_list.len} mod(s) for #{self.active_game_name()} (#{@conflicts.len} conflict(s), #{@dep_issues.len} dep issue(s))."
     else
       @current_mods_dir = ""
       @current_loader_ini = ""
@@ -487,6 +497,7 @@ class GuiState
       @launch_hint = self.active_launch_override()
       @mod_list = Array[mods.ModInfo].new()
       @conflicts = Array[mods.ModConflict].new()
+      @dep_issues = Array[deps.DepIssue].new()
       @status_line = "No Steam/Proton install found for #{self.active_game_name()} (#{self.active_game_appid()})."
     end
 
@@ -510,6 +521,7 @@ class GuiState
       if @current_mods_dir.len > 0
         @mod_list = mods.scan_mods(@current_mods_dir, @active_order)
         @conflicts = mods.detect_conflicts(@mod_list)
+        @dep_issues = deps.analyze_dependencies(@mod_list)
       end
       self.refresh_loader_status()
       self.set_toast(msg, ui.ToastKind.success)
@@ -650,11 +662,57 @@ class GuiState
     when .ok(folder)
       @mod_list = mods.scan_mods(@current_mods_dir, @active_order)
       @conflicts = mods.detect_conflicts(@mod_list)
+      @dep_issues = deps.analyze_dependencies(@mod_list)
       @install_modal_open = false
       @install_zip_path = ""
       self.set_toast("Imported '#{folder}' into #{self.active_game_short()} mods folder.", ui.ToastKind.success)
     when .err(e)
       self.set_toast("Import failed: #{e}", ui.ToastKind.error)
+    end
+  end
+
+  def do_fix_local_deps() -> Void
+    if @current_mods_dir.len == 0
+      self.set_toast("No #{self.active_game_short()} mods directory detected.", ui.ToastKind.warning)
+      return
+    end
+    @active_order = deps.fix_local_dependencies(@active_order, @mod_list)
+    self.persist_and_rescan("Enabled and reordered local dependencies (click Sync to apply).")
+  end
+
+  def do_download_missing_deps() -> Void
+    if !@deps_risk_agreed
+      self.set_toast(deps.risk_warning_text() + " Check the agreement box first.", ui.ToastKind.warning)
+      return
+    end
+    if @current_mods_dir.len == 0
+      self.set_toast("No #{self.active_game_short()} mods directory detected.", ui.ToastKind.warning)
+      return
+    end
+    dres = deps.download_missing_dependencies(@current_mods_dir, @active_order, @deps_risk_agreed)
+    match dres
+    when .err(e)
+      self.set_toast("Dependency download failed: #{e}", ui.ToastKind.error)
+    when .ok(out)
+      @mod_list = mods.scan_mods(@current_mods_dir, @active_order)
+      if out.downloaded_folders.len > 0
+        @active_order = deps.fix_local_dependencies(@active_order, @mod_list)
+        prof = mods.ModProfile.new(gui_default_profile, self.active_game_id(), @active_order)
+        _ = mods.save_profile(prof)
+        @mod_list = mods.scan_mods(@current_mods_dir, @active_order)
+      end
+      @conflicts = mods.detect_conflicts(@mod_list)
+      @dep_issues = deps.analyze_dependencies(@mod_list)
+      self.refresh_loader_status()
+      @deps_modal_open = false
+      @deps_risk_agreed = false
+      if out.errors.len > 0
+        self.set_toast("Downloaded #{out.downloaded_folders.len} dep(s) with #{out.errors.len} error(s): #{out.errors[0]}", ui.ToastKind.warning)
+      elsif out.downloaded_folders.len > 0
+        self.set_toast("Installed #{out.downloaded_folders.len} dependency mod(s) (click Sync to apply).", ui.ToastKind.success)
+      else
+        self.set_toast("No downloadable dependencies were installed (#{out.skipped_manual.len} manual).", ui.ToastKind.info)
+      end
     end
   end
 end
@@ -800,6 +858,8 @@ priv def render_frame(u: Ptr[ui.Ui], frame: Ptr[app.AppFrame], st: GuiState) -> 
   pending_launch = false
   pending_copy = false
   pending_open_install = false
+  pending_open_deps = false
+  pending_fix_local_deps = false
   pending_open_folder = false
   pending_dismiss_toast = false
 
@@ -1168,22 +1228,49 @@ priv def render_frame(u: Ptr[ui.Ui], frame: Ptr[app.AppFrame], st: GuiState) -> 
       end
 
       rp.separator()
-      rp.subheading("Conflicts")
-      if st.conflicts.len == 0
-        rp.pill_tag("No conflicts detected", color.rgba(34, 197, 94, 30), color.color_from_hex(0x86EFAC))
-      else
+      rp.subheading("Conflicts & Dependencies")
+      dep_n = st.dep_issues.len
+      dep_miss = deps.count_missing_issues(st.dep_issues)
+      dep_loc = deps.count_local_issues(st.dep_issues)
+      rp.hstack(26, 8) do |cdr|
+        if st.conflicts.len == 0
+          cdr.pill_tag("0 Conflicts", color.rgba(34, 197, 94, 30), color.color_from_hex(0x86EFAC))
+        else
+          cdr.pill_tag("#{st.conflicts.len} Conflict(s)", color.rgba(239, 68, 68, 46), color.color_from_hex(0xFCA5A5))
+        end
+        if dep_n == 0
+          cdr.pill_tag("Deps OK", color.rgba(34, 197, 94, 30), color.color_from_hex(0x86EFAC))
+        elsif dep_miss > 0
+          cdr.pill_tag("#{dep_miss} Missing Dep(s)", color.rgba(239, 68, 68, 46), color.color_from_hex(0xFCA5A5))
+        else
+          cdr.pill_tag("#{dep_loc} Local Dep Issue(s)", color.rgba(250, 204, 21, 34), samm_gold())
+        end
+      end
+      if st.conflicts.len > 0
         shown: Usize = 0
         ci: Usize = 0
-        while ci < st.conflicts.len and shown < gui_max_conflicts_shown
+        while ci < st.conflicts.len and shown < 2
           c = st.conflicts[ci]
-          cr = rp.allocate(0, 32)
+          cr = rp.allocate(0, 28)
           canvas.canvas_fill_rounded_rect(&rp.canvas, cr, 6, color.rgba(239, 68, 68, 28), 1, color.rgba(239, 68, 68, 110))
-          canvas.canvas_draw_text_px(&rp.canvas, cr.x + 10, cr.y + 8, truncate_text("#{c.mod_a} <-> #{c.mod_b}: #{c.reason}", 64), 11, false, color.color_from_hex(0xFECACA))
+          canvas.canvas_draw_text_px(&rp.canvas, cr.x + 10, cr.y + 7, truncate_text("#{c.mod_a} <-> #{c.mod_b}: #{c.reason}", 64), 11, false, color.color_from_hex(0xFECACA))
           shown += 1
           ci += 1
         end
-        if st.conflicts.len > gui_max_conflicts_shown
-          rp.muted_label("... and #{st.conflicts.len - gui_max_conflicts_shown} more")
+        if st.conflicts.len > 2
+          rp.muted_label("... and #{st.conflicts.len - 2} more conflict(s)")
+        end
+      end
+      if dep_n > 0
+        rp.hstack(30, 8) do |dbtn|
+          if dep_loc > 0
+            if dbtn.button("Fix Local Deps")
+              pending_fix_local_deps = true
+            end
+          end
+          if dbtn.button("Dependencies (#{dep_n})")
+            pending_open_deps = true
+          end
         end
       end
 
@@ -1277,6 +1364,68 @@ priv def render_frame(u: Ptr[ui.Ui], frame: Ptr[app.AppFrame], st: GuiState) -> 
     end
   end
 
+  # In-app Dependencies & Mandatory Risk Agreement modal
+  if st.deps_modal_open
+    still_open_d = u.modal("samm_deps_modal", "#{st.active_game_short()} Mod Dependencies", st.deps_modal_open, fn() -> Void do
+      warn_r = u.allocate(0, 56)
+      canvas.canvas_fill_rounded_rect(&u.canvas, warn_r, 8, color.rgba(239, 68, 68, 36), 1, samm_red())
+      canvas.canvas_draw_text_px(&u.canvas, warn_r.x + 12, warn_r.y + 10, deps.risk_warning_text(), 13, true, color.color_from_hex(0xFECACA))
+      canvas.canvas_draw_text_px(&u.canvas, warn_r.x + 12, warn_r.y + 30, "Third-party mods are unsigned and may include native DLLs. Only download trusted sources.", 11, false, samm_gold())
+
+      shown_d: Usize = 0
+      di: Usize = 0
+      while di < st.dep_issues.len and shown_d < 5
+        iss = st.dep_issues[di]
+        dname = deps.dep_display_name(iss.dep)
+        tag = "[#{iss.kind}]"
+        if iss.kind == "missing"
+          if iss.downloadable
+            tag = "[auto: #{iss.source_host}]"
+          else
+            tag = "[manual]"
+          end
+        end
+        u.muted_label(truncate_text("#{tag} #{iss.mod_folder} -> #{dname} (#{iss.note})", 82))
+        shown_d += 1
+        di += 1
+      end
+      if st.dep_issues.len > 5
+        u.muted_label("... and #{st.dep_issues.len - 5} more dependency issue(s)")
+      end
+
+      u.space(4)
+      st.deps_risk_agreed = u.checkbox("I agree: downloading mods is always at my own risk", st.deps_risk_agreed)
+      u.space(4)
+      dl_ready = deps.count_downloadable_issues(st.dep_issues) > 0
+      loc_ready = deps.count_local_issues(st.dep_issues) > 0
+      u.hstack(34, 8) do |dm|
+        if dl_ready
+          if st.deps_risk_agreed
+            if dm.accent_button("Download Missing")
+              st.deps_modal_action = 1
+            end
+          else
+            if dm.button("Agree Above to Download")
+              st.deps_modal_action = 4
+            end
+          end
+        end
+        if loc_ready
+          if dm.button("Fix Local Order")
+            st.deps_modal_action = 2
+          end
+        end
+        if dm.button("Close")
+          st.deps_modal_action = 3
+        end
+      end
+    end)
+    if !still_open_d
+      st.deps_modal_open = false
+      st.deps_risk_agreed = false
+    end
+  end
+
   changed = false
   if pending_dismiss_toast
     st.toast_msg = ""
@@ -1284,6 +1433,30 @@ priv def render_frame(u: Ptr[ui.Ui], frame: Ptr[app.AppFrame], st: GuiState) -> 
   end
   if pending_open_install
     st.install_modal_open = true
+    changed = true
+  end
+  if pending_open_deps
+    st.deps_modal_open = true
+    st.deps_risk_agreed = false
+    changed = true
+  end
+  if pending_fix_local_deps
+    st.do_fix_local_deps()
+    changed = true
+  end
+  if st.deps_modal_action != 0
+    dact = st.deps_modal_action
+    st.deps_modal_action = 0
+    if dact == 1
+      st.do_download_missing_deps()
+    elsif dact == 2
+      st.do_fix_local_deps()
+    elsif dact == 3
+      st.deps_modal_open = false
+      st.deps_risk_agreed = false
+    elsif dact == 4
+      st.set_toast(deps.risk_warning_text() + " Check the agreement box first.", ui.ToastKind.warning)
+    end
     changed = true
   end
   if pending_open_folder
@@ -1414,11 +1587,11 @@ def render_preview_ppm(ppm_path: String) -> Bool
   st.active_order.push("chao-world-ext")
   st.active_order.push("hd-gui-overhaul")
 
-  st.mod_list.push(mods.ModInfo.new("sa2-render-fix", "SA2 Render Fix", "Community", "1.4.2", "Improves lighting, shadows, transparency sorting, and widescreen scaling across stages and cutscenes.", "Fixes", "RenderFix.dll", true, 0, true))
-  st.mod_list.push(mods.ModInfo.new("chao-world-ext", "Chao World Extended", "Community", "9.5.1", "Expands Chao Garden breeding, black market rotation, and garden quality-of-life tweaks.", "Gameplay", "CWE.dll", true, 1, true))
-  st.mod_list.push(mods.ModInfo.new("hd-gui-overhaul", "HD HUD & Fonts", "Modder", "2.0.0", "Crisp vector-redrawn menus, icons, and stage title cards for 1080p and 4K monitors.", "Visual", "RenderFix.dll", true, 2, true))
-  st.mod_list.push(mods.ModInfo.new("stage-select-qol", "Fast Stage Transitions", "Modder", "0.9.3", "Skips extra logo fadeouts and speeds up returning to stage select.", "Tweaks", "", false, -1, true))
-  st.mod_list.push(mods.ModInfo.new("alt-soundtrack", "Classic Soundtrack Pack", "Modder", "1.2.0", "Optional alternate music arrangements for City Escape, Green Forest, and Final Rush.", "Audio", "", false, -1, true))
+  st.mod_list.push(mods.ModInfo.new("sa2-render-fix", "sa2.render.fix", "SA2 Render Fix", "Community", "1.4.2", "Improves lighting, shadows, transparency sorting, and widescreen scaling across stages and cutscenes.", "Fixes", "RenderFix.dll", Array[mods.ModDep].new(), true, 0, true))
+  st.mod_list.push(mods.ModInfo.new("chao-world-ext", "sa2.cwe", "Chao World Extended", "Community", "9.5.1", "Expands Chao Garden breeding, black market rotation, and garden quality-of-life tweaks.", "Gameplay", "CWE.dll", Array[mods.ModDep].new(), true, 1, true))
+  st.mod_list.push(mods.ModInfo.new("hd-gui-overhaul", "sa2.hd.gui", "HD HUD & Fonts", "Modder", "2.0.0", "Crisp vector-redrawn menus, icons, and stage title cards for 1080p and 4K monitors.", "Visual", "RenderFix.dll", Array[mods.ModDep].new(), true, 2, true))
+  st.mod_list.push(mods.ModInfo.new("stage-select-qol", "", "Fast Stage Transitions", "Modder", "0.9.3", "Skips extra logo fadeouts and speeds up returning to stage select.", "Tweaks", "", Array[mods.ModDep].new(), false, -1, true))
+  st.mod_list.push(mods.ModInfo.new("alt-soundtrack", "", "Classic Soundtrack Pack", "Modder", "1.2.0", "Optional alternate music arrangements for City Escape, Green Forest, and Final Rush.", "Audio", "", Array[mods.ModDep].new(), false, -1, true))
   st.conflicts.push(mods.ModConflict.new("sa2-render-fix", "hd-gui-overhaul", "duplicate DLL file: RenderFix.dll"))
   st.selected_idx = 0
   st.toast_msg = "Enabled 'hd-gui-overhaul' (click Sync INI to apply to SA2ModLoader.ini)."
