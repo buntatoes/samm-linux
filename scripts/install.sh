@@ -103,7 +103,7 @@ elif [ -x "$HOME/.local/bin/hlc" ]; then
   HLC_BIN="$HOME/.local/bin/hlc"
 else
   echo "samm-linux install: 'hlc' not found in PATH or \$HOME/.local/bin/hlc." >&2
-  echo "Install H first: https://github.com/hlangdev/h-lang/releases" >&2
+  echo "Install H first: https://github.com/hlangdev/H/releases" >&2
   exit 1
 fi
 
